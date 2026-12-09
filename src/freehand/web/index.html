@@ -35,8 +35,14 @@
       <button id="quick" class="nav-action" type="button" title="Quick switcher" aria-label="Quick switcher"></button>
       <button id="inbox" class="nav-action" type="button" title="Activity: running, failed and unread conversations"
               aria-label="Activity"><span>Activity</span></button>
-      <button id="open-project-workbench" class="nav-action" type="button" aria-controls="project-workbench"
-              hidden><span>Project workbench</span></button>
+      <button id="open-project-bot" class="nav-action" type="button" aria-controls="project-workbench" hidden>
+        <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H9l-5 4zM8 10h8"/></svg>
+        <span>Bot</span></button>
+      <button id="open-project-workbench" class="nav-action" type="button" aria-controls="project-workbench" hidden>
+        <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 1.5 1.5L8 5m-4 7 1.5 1.5L8 11m-4 7 1.5 1.5L8 17m3-11h9m-9 6h9m-9 6h9"/></svg>
+        <span>Tasks</span></button>
     </nav>
     <label class="find" hidden><span class="sr">Search sessions</span>
       <input id="find" type="search" placeholder="Search sessions" autocomplete="off" spellcheck="false">
@@ -84,10 +90,10 @@
         <h1 id="title" title="Rename (Enter or F2)" tabindex="0">New conversation</h1>
       </div>
       <div id="project-workbench-heading" class="head-context" hidden>
-        <h1>Project workbench</h1>
+        <h1 id="project-workbench-title">Tasks</h1>
       </div>
+      <button id="close-project-workbench" class="chip" type="button" hidden>Back to conversation</button>
       <div class="head-tools">
-        <button id="close-project-workbench" class="chip" type="button" hidden>Back to conversation</button>
         <button id="more" class="icon" type="button" title="Session menu" aria-label="Session menu"
                 aria-haspopup="menu" disabled></button>
       </div>
@@ -100,7 +106,7 @@
         <button id="enable-project-workbench" class="btn ink" type="button" hidden>Enable workbench</button>
       </div>
       <iframe id="project-workbench-frame" sandbox="allow-same-origin allow-scripts allow-forms"
-              title="Project tasks and automation" hidden></iframe>
+              title="Project workspace" hidden></iframe>
     </section>
 
     <div id="findbar" role="search" hidden>

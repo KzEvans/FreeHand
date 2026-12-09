@@ -2,11 +2,12 @@
 (() => {
   "use strict";
   const get = id => document.getElementById(id);
-  const openButton = get("open-project-workbench"), closeButton = get("close-project-workbench");
+  const buttons = { bot:get("open-project-bot"), tasks:get("open-project-workbench") };
+  const labels = { bot:"Bot", tasks:"Tasks" }, closeButton = get("close-project-workbench");
   const panel = get("project-workbench"), frame = get("project-workbench-frame");
   const main = panel.parentElement, setup = get("project-workbench-setup");
   const enable = get("enable-project-workbench"), status = get("project-workbench-status");
-  let opened = false, enabled = false, loading = false;
+  let active = null, enabled = false, loading = false;
 
   async function request(enableNow = false) {
     const headers = { ...window.freehandAuthHeaders() };
@@ -38,48 +39,69 @@
     } catch { /* The host never needs to read a cross-origin frame. */ }
   }
 
+  function syncPane() {
+    if (!active) return;
+    frame.dataset.pane = active;
+    try {
+      if (frame.contentWindow.location.pathname === "/hybrid.html") {
+        frame.contentDocument.dispatchEvent(new Event("freehand-hybrid-pane"));
+      }
+    } catch { /* The optional pane can only be controlled at its own origin. */ }
+  }
+
   function showFrame() {
-    if (!opened || !enabled) return;
+    if (!active || !enabled) return;
     setup.hidden = true;
     frame.hidden = false;
+    syncPane();
     if (!frame.hasAttribute("src")) frame.src = "/hybrid.html?embedded=1";
     syncTheme();
   }
 
-  async function show() {
-    if (opened) return;
-    opened = true;
+  function show(pane) {
+    if (active === pane) return;
+    active = pane;
+    get("project-workbench-title").textContent = labels[pane];
     panel.hidden = false;
     get("project-workbench-heading").hidden = false;
     closeButton.hidden = false;
     main.classList.add("project-workbench-open");
-    openButton.setAttribute("aria-current", "page");
-    closeButton.focus();
+    for (const [name, button] of Object.entries(buttons)) {
+      if (name === pane) button.setAttribute("aria-current", "page");
+      else button.removeAttribute("aria-current");
+    }
     showFrame();
   }
 
   function close(restoreFocus = false) {
-    if (!opened) return;
-    opened = false;
+    if (!active) return;
+    const restore = buttons[active];
+    active = null;
     panel.hidden = true;
     get("project-workbench-heading").hidden = true;
     closeButton.hidden = true;
     main.classList.remove("project-workbench-open");
-    openButton.removeAttribute("aria-current");
-    if (restoreFocus) openButton.focus();
+    delete frame.dataset.pane;
+    restore.removeAttribute("aria-current");
+    if (restoreFocus) restore.focus();
   }
 
-  openButton.addEventListener("click", () => { if (opened) close(true); else void show(); });
+  for (const [pane, button] of Object.entries(buttons)) {
+    button.addEventListener("click", () => show(pane));
+  }
+  frame.addEventListener("freehand-show-tasks", () => {
+    if (active === "bot") { show("tasks"); buttons.tasks.focus(); }
+  });
   closeButton.addEventListener("click", () => close(true));
   document.addEventListener("click", event => {
     if (event.target.closest?.("#new,#new-conversation,#sessions .row,#quick,#inbox")) close();
   }, true);
   window.addEventListener("freehand-session-created", () => close());
   document.addEventListener("keydown", event => {
-    if (opened && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "n") close();
-    if (opened && event.key === "Escape" && !document.querySelector("dialog[open]")) close(true);
+    if (active && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "n") close();
+    if (active && event.key === "Escape" && !document.querySelector("dialog[open]")) close(true);
   });
-  frame.addEventListener("load", syncTheme);
+  frame.addEventListener("load", () => { syncTheme(); syncPane(); });
   new MutationObserver(syncTheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   matchMedia("(prefers-color-scheme: dark)").addEventListener("change", syncTheme);
 
@@ -100,8 +122,8 @@
   });
   request().then(result => {
     enabled = result;
-    openButton.hidden = false;
-    status.textContent = "Enable project tasks and automation in this local service. Your conversation stays here.";
+    for (const button of Object.values(buttons)) button.hidden = false;
+    status.textContent = "Enable the Bot and project tasks in this local service. Your conversation stays here.";
     enable.hidden = enabled;
   }).catch(() => { /* Older desktop services and unauthorised pages keep the ordinary UI. */ });
 })();

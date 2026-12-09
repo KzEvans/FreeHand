@@ -238,3 +238,18 @@ dialog::backdrop { background: #111a1688; }
 :root[data-embedded] h1 { font-size: 1.5rem; }
 :root[data-embedded] .panel { border-radius: .75rem; }
 :root[data-embedded] .panel-head { padding-top: .8rem; }
+
+/* Separate destinations share the project picker; only Bot shows the conversation composer. */
+:root[data-pane="bot"] .mast .kicker, :root[data-pane="bot"] #subtitle { display: none; }
+:root[data-pane="bot"] .mast, :root[data-pane="bot"] #notice, #bot-pane {
+  width: min(100%, 52rem); margin-inline: auto;
+}
+#bot-empty { min-height: 12rem; }
+#bot-pane #chat-dialog[open] {
+  position: static; width: 100%; max-height: none; margin: 0;
+  padding: 0 0 1rem; border: 0; border-radius: 0; background: transparent; box-shadow: none;
+}
+#bot-pane .chat-head .kicker { display: none; }
+#bot-pane #chat-title { font-size: 1rem; }
+#bot-pane #chat-scroll { height: clamp(10rem, calc(100dvh - 21rem), 42rem); }
+#bot-pane #chat-text { padding: .65rem .8rem; border-radius: .75rem; }

@@ -41,6 +41,11 @@
     "Ask anything, or describe a task": "问个问题，或描述你想完成的任务",
     "Each conversation has its own local folder": "每个会话都有自己的本地工作目录",
     "General": "通用", "Tools & connections": "工具与连接", "Workspace & data": "工作区与数据",
+    "Tasks": "任务", "Project workbench": "项目工作台", "Enable workbench": "启用工作台",
+    "Back to conversation": "返回会话", "Project workspace": "项目工作区",
+    "Checking this local Freehand service…": "正在检查本地 Freehand 服务…",
+    "Enable the Bot and project tasks in this local service. Your conversation stays here.":
+      "在本地服务中启用 Bot 和项目任务。原有会话不受影响。",
     "Application": "应用", "Settings sections": "设置分类", "Settings section": "设置分类",
     "Close settings": "关闭设置", "Workspace": "工作区", "Workspace tools": "工作区工具",
     "Workspace overview": "工作区总览", "Hide terminal": "隐藏终端",
@@ -528,7 +533,7 @@
   // summaries, the footers of replies)
   const excluded = "#log .say,#log .you,#log .step,code,pre,.math,textarea,.file-name,.commit-row,"
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
-  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
+  const roots = "#side,#head,#project-workbench,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
     + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
   function update() {

@@ -91,6 +91,8 @@
 
   const embedded = window.parent !== window && new URLSearchParams(location.search).get("embedded") === "1";
   if (embedded) document.documentElement.dataset.embedded = "true";
+  let shellPane = null;
+  const botVisible = () => shellPane === "bot";
   const paneVisible = () => !document.hidden && !(embedded && window.frameElement?.closest("[hidden]"));
 
 
@@ -163,6 +165,32 @@
     $("sync").dataset.ok = String(ok); $("sync").textContent = ok ? "已连接" : "已断开 · 显示最后一次记录";
     $("add-task").disabled = !ui.project || !ok || !ui.board;
     $("open-chat").disabled = !ui.project || !ok || !ui.board;
+  }
+  function renderBot() {
+    if (!embedded) return;
+    const inline = botVisible(), ready = Boolean(ui.board);
+    $("bot-pane").hidden = !inline;
+    $("task-pane").hidden = inline;
+    $("bot-empty").hidden = ready;
+    $("bot-add-project").hidden = $("sync").dataset.ok !== "true" || Boolean(ui.project);
+    $("bot-empty-copy").textContent = $("sync").dataset.ok === "false" ? "本机服务未连接，可刷新重试。" :
+      $("bot-add-project").hidden ? "正在加载项目…" : "先创建项目，Bot 会在该项目中保留对话与计划。";
+    const chat = $("chat-dialog");
+    chat.hidden = !inline;
+    if (inline && ready && !chat.open && !$("dialog").open) openChat();
+  }
+  function selectShellPane() {
+    const mode = window.frameElement?.dataset.pane;
+    if (mode !== "bot" && mode !== "tasks") return;
+    const changed = mode !== shellPane;
+    shellPane = mode;
+    document.documentElement.dataset.pane = mode;
+    if (changed && $("dialog").open && !ui.formPending) $("dialog").close();
+    renderBot();
+    if (mode === "tasks") {
+      viewbox();
+      if (ui.direct && !ui.direct.sent) render();
+    } else if (changed && chatIsCurrent(ui.chat)) readChat(ui.chat);
   }
   function busyControls() {
     const locked = ui.pending || ui.formPending;
@@ -373,7 +401,7 @@
       const scope=ui.list?$("tree"):$("map");
       [...scope.querySelectorAll("[data-id]")].find(n=>n.dataset.id===focusID)?.focus({preventScroll:true});
     }
-    inspector(); busyControls();
+    inspector(); busyControls(); renderBot();
   }
   function block(host, label, entries) {
     host.append(el("h4",label)); const ul=el("ul");
@@ -909,7 +937,8 @@
     $("chat-title").textContent=ui.board.project.name+" · 聊天";
     $("chat-messages").replaceChildren(); $("chat-text").value="";
     updateChatModelOptions(true);
-    $("chat-dialog").showModal(); $("chat-text").focus();
+    if (embedded) $("chat-dialog").show();
+    else { $("chat-dialog").showModal(); $("chat-text").focus(); }
     readChat(view);
   }
   function clearChat() {
@@ -997,7 +1026,7 @@
 
   async function artifactManifest(taskId=null) {
     const project=ui.project, dlg=$("dialog"), task=taskId && ui.drawn?.taskBy.get(taskId);
-    if (!project || dlg.open || $("chat-dialog").open || ui.pending || ui.formPending) return;
+    if (!project || dlg.open || (!embedded && $("chat-dialog").open) || ui.pending || ui.formPending) return;
     const query="?project_id="+encodeURIComponent(project);
     $("dialog-title").textContent=task ? "任务产物 · "+task.title : "项目产物清单";
     $("dialog-help").textContent="清单只显示已登记的文件与指纹。选择预览才读取文本，不会调用模型。";
@@ -1344,12 +1373,24 @@
   $("chat-form").addEventListener("submit",submitChat);
   $("chat-refresh").onclick=()=>readChat(ui.chat);
   $("chat-older").onclick=()=>readChat(ui.chat,true);
-  $("chat-plan").onclick=()=>{closeChat(); showForm("bot");};
+  $("chat-plan").onclick=()=>{if (!embedded) closeChat(); showForm("bot");};
+  $("bot-add-project").onclick=()=>showForm("project");
+  if (embedded) {
+    $("open-chat").hidden=true;
+    $("close-chat").hidden=true;
+    $("bot-show-tasks").hidden=false;
+    $("bot-show-tasks").onclick=()=>window.frameElement?.dispatchEvent(new Event("freehand-show-tasks"));
+    $("bot-pane").append($("chat-dialog"));
+    document.addEventListener("freehand-hybrid-pane",selectShellPane);
+    selectShellPane();
+  }
   $("reject-plan").onclick=e=>{
     if(["plan-review","memory-candidate-apply"].includes(ui.after?.type))submitForm(e,"rejected");
   };
   $("dialog").addEventListener("cancel",e=>{if(ui.formPending)e.preventDefault();});
-  $("dialog").addEventListener("close",()=>{if (!$("dialog").open) ui.after=null;});
+  $("dialog").addEventListener("close",()=>{
+    if (!$("dialog").open) { ui.after=null; renderBot(); }
+  });
   $("dismiss").onclick=()=>{if(!ui.formPending)$("dialog").close();};
   document.addEventListener("visibilitychange",()=>{if(!document.hidden && ui.direct && !ui.direct.sent)render();});
   $("notice-close").onclick=()=>{$("notice").hidden=true;};
@@ -1413,9 +1454,9 @@
   new ResizeObserver(()=>viewbox()).observe($("map-wrap"));
   matchMedia("(max-width:660px)").addEventListener("change",e=>{if(!ui.viewUserSet){ui.list=e.matches;render();}});
   setInterval(()=>{
-    if(paneVisible() && !$("dialog").open && !$("chat-dialog").open
+    if(paneVisible() && !$("dialog").open && (embedded || !$("chat-dialog").open)
       && !ui.pending && !ui.formPending && !gesture) loadBoard();
   },9000);
-  setInterval(()=>{ if(paneVisible() && chatIsCurrent(ui.chat))readChat(ui.chat); },2500);
+  setInterval(()=>{ if(paneVisible() && (!embedded || botVisible()) && chatIsCurrent(ui.chat))readChat(ui.chat); },2500);
   Promise.all([loadProjects(),capabilities()]);
 })();

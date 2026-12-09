@@ -44,7 +44,7 @@ def test_project_workbench_enable_requires_local_authenticated_opt_in(tmp_path, 
         httpd.server_close()
 
 
-def test_default_shell_hosts_the_workbench_without_recreating_chat(tmp_path, isolated_home, chrome_binary):
+def test_bot_and_tasks_share_the_original_shell_without_recreating_chat(tmp_path, isolated_home, chrome_binary):
     from test_web_e2e import CDPPage
 
     httpd, hub = server.make_server(tmp_path)
@@ -56,7 +56,7 @@ def test_default_shell_hosts_the_workbench_without_recreating_chat(tmp_path, iso
         draft = "An unsent original Freehand draft"
         page.eval("window.originalComposer = document.getElementById('composer')")
         page.eval("document.getElementById('input').value = " + json.dumps(draft))
-        click(page, "#open-project-workbench")
+        click(page, "#open-project-bot")
         assert hub.hybrid is None
         assert page.eval("!document.getElementById('side').hidden")
         click(page, "#enable-project-workbench")
@@ -64,6 +64,38 @@ def test_default_shell_hosts_the_workbench_without_recreating_chat(tmp_path, iso
         page.wait_for(f"{iframe}.contentDocument?.getElementById('sync')?.dataset.ok === 'true'")
         assert page.eval("location.pathname === '/' && !location.search")
         assert page.eval(iframe + ".getAttribute('src')") == "/hybrid.html?embedded=1"
+        doc = iframe + ".contentDocument"
+        def inside(node):
+            return f"{doc}.getElementById('{node}')"
+
+        page.wait_for(inside("bot-add-project") + ".checkVisibility()")
+        assert page.eval(inside("task-pane") + ".hidden")
+        assert page.eval("document.getElementById('open-project-bot').getAttribute('aria-current')") == "page"
+        project = hub.hybrid.post("projects", {"name": "Fixture project"})["project"]["id"]
+        hub.hybrid.post("tasks", {"title": "Fixture research task", "project_id": project})
+        page.eval(inside("refresh") + ".click()")
+        page.wait_for(inside("chat-dialog") + ".open")
+        assert not page.eval(inside("chat-dialog") + ".matches(':modal')")
+        assert page.eval(inside("chat-title") + ".textContent") == "Fixture project · 聊天"
+        assert page.eval(inside("chat-text") + ".checkVisibility()")
+        page.eval(inside("chat-text") + ".value='Project draft'")
+        page.eval(inside("chat-plan") + ".click()")
+        assert page.eval(inside("dialog") + ".matches(':modal')")
+        page.eval(inside("dismiss") + ".click()")
+        page.eval(inside("bot-show-tasks") + ".click()")
+        page.wait_for(inside("task-pane") + ".checkVisibility()")
+        assert page.eval(inside("bot-pane") + ".hidden")
+        assert page.eval("document.getElementById('open-project-workbench').getAttribute('aria-current')") == "page"
+        page.eval(inside("view") + ".click()")
+        assert "Fixture research task" in page.eval(inside("tree") + ".textContent")
+        page.eval(inside("add-task") + ".click()")
+        assert page.eval(inside("dialog") + ".matches(':modal')")
+        page.eval(inside("dismiss") + ".click()")
+        click(page, "#open-project-bot")
+        assert page.eval(inside("chat-text") + ".value") == "Project draft"
+        assert page.eval(inside("project") + ".value") == project
+        assert hub.hybrid.get("chat", {"project_id": project})["messages"] == []
+        assert hub.hybrid.get("board", {"project_id": project})["plans"] == []
         page.eval("document.documentElement.dataset.theme = 'light'")
         page.wait_for(f"getComputedStyle({iframe}.contentDocument.body).backgroundColor"
                       " === getComputedStyle(document.body).backgroundColor")
@@ -72,6 +104,7 @@ def test_default_shell_hosts_the_workbench_without_recreating_chat(tmp_path, iso
         assert page.eval("window.originalComposer === document.getElementById('composer')")
         assert page.eval("document.getElementById('input').value") == draft
         assert hub.hybrid is not None
+        assert not page.exceptions and not page.console_errors
     finally:
         page.close()
         httpd.shutdown()

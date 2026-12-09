@@ -28,7 +28,13 @@
   </section>
   <div class="notice" id="notice" role="status" hidden><span id="notice-text"></span>
     <button type="button" aria-label="关闭提示" id="notice-close">×</button></div>
-  <section class="panel" aria-label="任务工作区">
+  <section id="bot-pane" aria-label="项目 Bot" hidden>
+    <section id="bot-empty" class="empty">
+      <h2>项目 Bot</h2><p id="bot-empty-copy" role="status">正在加载项目…</p>
+      <button id="bot-add-project" class="primary" type="button" hidden>新建项目</button>
+    </section>
+  </section>
+  <section class="panel" id="task-pane" aria-label="任务工作区">
     <div class="panel-head"><div><p class="kicker">工作区 / 01</p><h2>任务导图</h2></div>
       <div class="panel-actions"><button id="open-chat" type="button" disabled>项目聊天</button>
         <button id="view" type="button" aria-pressed="false">层级列表</button>
@@ -95,7 +101,8 @@
     <label for="chat-text">聊天消息</label>
     <textarea id="chat-text" name="text" aria-describedby="chat-help" maxlength="16000" rows="3" required></textarea>
     <div class="chat-actions">
-      <button type="button" id="chat-plan">转到拟定计划</button>
+      <button type="button" id="bot-show-tasks" hidden>查看任务与计划</button>
+      <button type="button" id="chat-plan">拟定计划</button>
       <button type="button" id="chat-refresh">刷新消息</button>
       <button type="submit" id="chat-send" class="primary">发送聊天</button>
     </div>
