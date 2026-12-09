@@ -228,3 +228,13 @@ dialog::backdrop { background: #111a1688; }
   max-height: 48dvh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
   background: var(--paper); border: 1px solid var(--line); border-radius: .4rem; padding: .6rem;
 }
+
+/* When mounted in Freehand, the host keeps the only logo and navigation. Its theme supplies the palette. */
+:root[data-embedded] .top { padding: .5rem 1rem; }
+:root[data-embedded] .top .brand, :root[data-embedded] .top .slash,
+:root[data-embedded] .top .mode, :root[data-embedded] footer { display: none; }
+:root[data-embedded] main { width: 100%; padding-inline: clamp(.75rem,2.5vw,2rem); }
+:root[data-embedded] .mast { padding: 1rem 0; }
+:root[data-embedded] h1 { font-size: 1.5rem; }
+:root[data-embedded] .panel { border-radius: .75rem; }
+:root[data-embedded] .panel-head { padding-top: .8rem; }

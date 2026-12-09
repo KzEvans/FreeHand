@@ -72,7 +72,7 @@ def test_text_routes_and_no_display_receipt_for_write_plan(tmp_path, chrome_bina
     thread.start()
     page = CDPPage(chrome_binary)
     try:
-        page.call("Page.navigate", {"url": server.address(httpd, hub)})
+        page.call("Page.navigate", {"url": server.address(httpd, hub, standalone_hybrid=True)})
         page.wait_for("document.getElementById('open-chat')?.disabled===false")
 
         def fill(ident, value, change=False):

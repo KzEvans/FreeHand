@@ -56,6 +56,13 @@
     "No project": "无项目", "New session": "新建会话", "New conversation": "新建会话", "Projects": "项目",
     "Conversations": "会话", "Go anywhere": "快速跳转", "Search sessions": "搜索会话", "Quick switcher": "快速切换",
     "Files": "文件", "Git": "Git", "Terminal": "终端", "Activity": "活动", "More…": "更多…",
+    "Project workbench": "项目工作台", "Back to conversation": "返回会话",
+    "Enable workbench": "启用项目工作台", "Project tasks and automation": "项目任务与自动编排",
+    "Checking this local Freehand service…": "正在检查本机 Freehand 服务…",
+    "Enable project tasks and automation in this local service. Your conversation stays here.":
+      "为当前本机服务启用项目任务与自动编排。原会话不会刷新。",
+    "Project workbench is unavailable in this local service.": "当前本机服务不支持项目工作台。",
+    "The local service did not enable the workbench.": "本机服务未能启用项目工作台。",
     "Loading…": "加载中…", "Try again": "重试", "Workbench": "工作台", "Working files": "工作文件",
     "Conversation data": "会话数据", "All files": "全部文件", "Changed files": "改动文件", "Name": "名称",
     "Recently modified": "最近修改", "Folder": "文件夹", "Editor": "编辑器", "Save as…": "另存为…",

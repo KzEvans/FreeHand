@@ -249,6 +249,17 @@ class Hub:
         self.hybrid: Any = None                       # opt-in local Hybrid project workbench
         self.on_shutdown: Any = None                 # a background server: how /api/shutdown stops it
 
+    def enable_hybrid(self, config: Path | None = None) -> None:
+        """Enable this local service after explicit opt-in; only the operator can choose its config file."""
+        from freehand.hybrid.service import Service
+
+        with self.lock:
+            if self.hybrid is None:
+                directory = auth.home() / "hybrid"
+                default = directory / "settings.json"
+                self.hybrid = Service(self.cwd, directory / "workspace.sqlite3",
+                                      config or (default if default.is_file() else None))
+
     def issue_ticket(self, scope: str, held: str = "") -> str:
         """A value for one GET scope, so an image/PDF/EventSource URL does not have to carry the session token.
 
@@ -867,12 +878,14 @@ class Handler(BaseHTTPRequestHandler):
             data, kind = STATIC[url.path]
             if url.path == "/":
                 data = themed(data)
+            embedded_hybrid = url.path == "/hybrid.html" and query.get("embedded") == "1"
+            ancestors = "'self'" if embedded_hybrid else "'none'"
             self.reply(200, data, kind, {
                 "Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob: "
                                            # site icons of web links in replies (md.js `webIcon`)
                                            "https://www.google.com https://*.gstatic.com; "
                                            "frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; "
-                                           "frame-ancestors 'none'"})
+                                           f"frame-ancestors {ancestors}"})
             return
         if not self.allowed(changing=False, query=query, path=url.path):
             self.reply(403, b"Open Freehand with the address `freehand web` printed; this one carries no sign-in.\n",
@@ -894,6 +907,11 @@ class Handler(BaseHTTPRequestHandler):
     def get(self, path: str, query: dict[str, str]) -> None:
         hub = self.hub
         parts = [p for p in path.split("/") if p]
+        if parts == ["api", "hybrid-status"]:
+            if not self.allowed(changing=False):
+                raise ApiError(403, "Project workbench requires the session token.")
+            self.json({"enabled": hub.hybrid is not None})
+            return
         if len(parts) == 3 and parts[:2] == ["api", "hybrid"]:
             if hub.hybrid is None:
                 raise ApiError(404, "Hybrid is not enabled.")
@@ -1132,6 +1150,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self, parts: list[str], data: dict[str, Any]) -> dict[str, Any]:
         hub = self.hub
+        if parts == ["api", "hybrid-status"]:
+            if set(data) != {"enabled"} or data.get("enabled") is not True or not self.allowed(changing=True):
+                raise ApiError(403, "Project workbench requires explicit local opt-in.")
+            hub.enable_hybrid()
+            return {"enabled": True}
         if len(parts) == 3 and parts[:2] == ["api", "hybrid"]:
             if hub.hybrid is None:
                 raise ApiError(404, "Hybrid is not enabled.")
@@ -1294,8 +1317,7 @@ def make_server(cwd: Path, port: int = 0, *, hybrid: bool = False,
                 hybrid_config: Path | None = None) -> tuple[ThreadingHTTPServer, Hub]:
     hub = Hub(cwd)
     if hybrid:
-        from freehand.hybrid.service import Service
-        hub.hybrid = Service(cwd, auth.home() / "hybrid" / "workspace.sqlite3", hybrid_config)
+        hub.enable_hybrid(hybrid_config)
     handler = type("FreehandHandler", (Handler,), {"hub": hub})
     httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
     httpd.daemon_threads = True
@@ -1315,6 +1337,6 @@ def make_server(cwd: Path, port: int = 0, *, hybrid: bool = False,
     return httpd, hub
 
 
-def address(httpd: ThreadingHTTPServer, hub: Hub) -> str:
-    page = "hybrid.html" if hub.hybrid else ""
+def address(httpd: ThreadingHTTPServer, hub: Hub, *, standalone_hybrid: bool = False) -> str:
+    page = "hybrid.html" if standalone_hybrid and hub.hybrid else ""
     return f"http://127.0.0.1:{httpd.server_address[1]}/{page}?token={hub.token}"

@@ -15,7 +15,7 @@ def open_board(page, httpd, hub):
         chatRequests.push({method:opts.method,path:String(url),body:opts.body?JSON.parse(opts.body):null});
         return original.call(this,url,opts);
       };"""})
-    page.call("Page.navigate", {"url": server.address(httpd, hub)})
+    page.call("Page.navigate", {"url": server.address(httpd, hub, standalone_hybrid=True)})
     page.wait_for("document.getElementById('open-chat')?.disabled===false")
 
 

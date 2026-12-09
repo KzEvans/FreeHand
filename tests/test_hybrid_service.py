@@ -86,7 +86,7 @@ def test_hybrid_http_guard_and_opt_in(tmp_path, monkeypatch):
     thread.start()
     try:
         base = f"http://127.0.0.1:{web.server_port}"
-        assert "/hybrid.html?" in server.address(web, hub)
+        assert "/hybrid.html?" in server.address(web, hub, standalone_hybrid=True)
         with pytest.raises(HTTPError) as error:
             urlopen(base + "/api/hybrid/projects", timeout=3)
         assert error.value.code == 403

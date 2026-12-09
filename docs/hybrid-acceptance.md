@@ -175,3 +175,11 @@ uv run pytest -q tests/test_hybrid_context_sources.py tests/test_hybrid_route_ha
 配置流程的 `button_name` 为 `Record sample result`，`before_status` 为 `Ready`，
 `after_status` 为 `Recorded`。该样例不联网、不提交表单、不打开其他标签。批准一次应只改变
 本页状态；页签、按钮或初始状态不匹配应阻止点击。真实驱动兼容性仍须在 Mac 上观察。
+
+
+### 原版前端与桌面入口
+
+默认首页、原侧栏、会话、未发送草稿及输入框须保留。在带认证的本机服务中点 Project workbench；
+未启用时应先提示，确认后才能加载项目面板。切回会话不刷新页面，项目面板跟随原版明暗主题。
+Electron 使用同一个 Web 前端，由新版后台服务提供此入口。Chromium 验证共享界面不等于
+已经构建或验收 Mac 的桌面安装包。

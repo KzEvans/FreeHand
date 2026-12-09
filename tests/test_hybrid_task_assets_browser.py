@@ -52,7 +52,7 @@ def test_task_asset_control_and_literal_preview(tmp_path, chrome_binary, monkeyp
     thread.start()
     page = CDPPage(chrome_binary)
     try:
-        page.call("Page.navigate", {"url": server.address(httpd, hub)})
+        page.call("Page.navigate", {"url": server.address(httpd, hub, standalone_hybrid=True)})
         page.wait_for("document.getElementById('project-title')?.textContent==='Task assets fixture'")
 
         def click_label(label, scope="#inspector"):

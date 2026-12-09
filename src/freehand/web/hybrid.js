@@ -89,6 +89,11 @@
   if (typeof module !== "undefined" && module.exports) module.exports = {scene, safeHref, statusText};
   if (typeof document === "undefined") return;
 
+  const embedded = window.parent !== window && new URLSearchParams(location.search).get("embedded") === "1";
+  if (embedded) document.documentElement.dataset.embedded = "true";
+  const paneVisible = () => !document.hidden && !(embedded && window.frameElement?.closest("[hidden]"));
+
+
   const $ = id => document.getElementById(id);
   const el = (tag, text, cls) => {
     const n = document.createElement(tag);
@@ -408,7 +413,7 @@
     function afterPaint() {
       requestAnimationFrame(()=>requestAnimationFrame(async ()=>{
         if (ui.direct!==armed || armed.sent || ui.pending || armed.project!==ui.project || ui.selected!==ROOT
-          || !item.isConnected || document.hidden || $("dialog").open || !visible(item.querySelector("h5"))
+          || !item.isConnected || !paneVisible() || $("dialog").open || !visible(item.querySelector("h5"))
           || !visible(outline.firstElementChild)) return;
         armed.sent=true; ui.pending=true; busyControls(); ui.directObserver?.disconnect();
         try {
@@ -1408,9 +1413,9 @@
   new ResizeObserver(()=>viewbox()).observe($("map-wrap"));
   matchMedia("(max-width:660px)").addEventListener("change",e=>{if(!ui.viewUserSet){ui.list=e.matches;render();}});
   setInterval(()=>{
-    if(!document.hidden && !$("dialog").open && !$("chat-dialog").open
+    if(paneVisible() && !$("dialog").open && !$("chat-dialog").open
       && !ui.pending && !ui.formPending && !gesture) loadBoard();
   },9000);
-  setInterval(()=>{ if(!document.hidden && chatIsCurrent(ui.chat))readChat(ui.chat); },2500);
+  setInterval(()=>{ if(paneVisible() && chatIsCurrent(ui.chat))readChat(ui.chat); },2500);
   Promise.all([loadProjects(),capabilities()]);
 })();

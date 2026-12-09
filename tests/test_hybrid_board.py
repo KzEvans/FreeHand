@@ -54,7 +54,7 @@ def test_hybrid_browser_project_tasks_graph_and_unverified_run(tmp_path, isolate
             if(opts.method==="POST") window.hybridWrites.push(String(url));
             return original.call(this,url,opts);
           };"""})
-        page.call("Page.navigate", {"url": server.address(httpd, hub)})
+        page.call("Page.navigate", {"url": server.address(httpd, hub, standalone_hybrid=True)})
         page.wait_for("document.getElementById('sync')?.dataset.ok === 'true'")
         assert "?token=" not in page.eval("location.href")
         page.wait_for("document.getElementById('empty-title').textContent==='从一个项目开始'")
@@ -169,7 +169,7 @@ def test_hybrid_browser_review_direct_display_and_memory(tmp_path, isolated_home
             }
             return original.call(this,url,opts);
           };"""})
-        page.call("Page.navigate", {"url": server.address(httpd, hub)})
+        page.call("Page.navigate", {"url": server.address(httpd, hub, standalone_hybrid=True)})
         page.wait_for("document.getElementById('project-title')?.textContent === 'Plan review fixture'")
 
         def click_label(label):

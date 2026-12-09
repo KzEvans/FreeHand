@@ -10,6 +10,7 @@
 <link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/workbench.css">
 <link rel="stylesheet" href="/panels.css">
+<link rel="stylesheet" href="/hybrid-shell.css">
 <link rel="stylesheet" href="/file-icons.css">
 </head>
 <body>
@@ -34,6 +35,8 @@
       <button id="quick" class="nav-action" type="button" title="Quick switcher" aria-label="Quick switcher"></button>
       <button id="inbox" class="nav-action" type="button" title="Activity: running, failed and unread conversations"
               aria-label="Activity"><span>Activity</span></button>
+      <button id="open-project-workbench" class="nav-action" type="button" aria-controls="project-workbench"
+              hidden><span>Project workbench</span></button>
     </nav>
     <label class="find" hidden><span class="sr">Search sessions</span>
       <input id="find" type="search" placeholder="Search sessions" autocomplete="off" spellcheck="false">
@@ -80,11 +83,25 @@
         <span id="crumb"></span>
         <h1 id="title" title="Rename (Enter or F2)" tabindex="0">New conversation</h1>
       </div>
+      <div id="project-workbench-heading" class="head-context" hidden>
+        <h1>Project workbench</h1>
+      </div>
       <div class="head-tools">
+        <button id="close-project-workbench" class="chip" type="button" hidden>Back to conversation</button>
         <button id="more" class="icon" type="button" title="Session menu" aria-label="Session menu"
                 aria-haspopup="menu" disabled></button>
       </div>
     </header>
+
+    <section id="project-workbench" aria-label="Project workbench" hidden>
+      <div id="project-workbench-setup" class="setup">
+        <h2>Project workbench</h2>
+        <p id="project-workbench-status" role="status">Checking this local Freehand service…</p>
+        <button id="enable-project-workbench" class="btn ink" type="button" hidden>Enable workbench</button>
+      </div>
+      <iframe id="project-workbench-frame" sandbox="allow-same-origin allow-scripts allow-forms"
+              title="Project tasks and automation" hidden></iframe>
+    </section>
 
     <div id="findbar" role="search" hidden>
       <input id="findtext" type="search" placeholder="Find in this conversation" aria-label="Find in this conversation"
@@ -144,5 +161,6 @@
 <script src="/workbench.js"></script>
 <script src="/terminal.js"></script>
 <script src="/panels.js"></script>
+<script src="/hybrid-shell.js"></script>
 </body>
 </html>
