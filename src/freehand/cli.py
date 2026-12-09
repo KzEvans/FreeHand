@@ -933,6 +933,9 @@ def cmd_acp(args: argparse.Namespace) -> int:
 def cmd_web(args: argparse.Namespace) -> int:
     """The interface in a browser window (or, with --json, for the desktop app that starts this)."""
     from freehand import daemon, server
+    if (args.hybrid and (args.daemon or args.background)) or (args.hybrid_config and not args.hybrid):
+        print("Use --hybrid in the foreground. --hybrid-config requires --hybrid.", file=sys.stderr)
+        return 2
     if args.daemon:
         return daemon.serve(Path.cwd())
     if args.background:
@@ -943,7 +946,8 @@ def cmd_web(args: argparse.Namespace) -> int:
             return 1
         return 0
     try:
-        httpd, hub = server.make_server(Path.cwd(), args.port)
+        httpd, hub = server.make_server(Path.cwd(), args.port, hybrid=args.hybrid,
+                                        hybrid_config=args.hybrid_config)
     except OSError as exc:
         print(f"Could not listen on 127.0.0.1:{args.port} ({exc}).", file=sys.stderr)
         return 1
@@ -1310,6 +1314,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--daemon", action="store_true", help=argparse.SUPPRESS)   # the background server itself
     p.add_argument("--json", action="store_true", help="print the address as one JSON line and open nothing "
                    "(what the desktop app uses)")
+    p.add_argument("--hybrid", action="store_true", help="open the opt-in local project workbench")
+    p.add_argument("--hybrid-config", type=Path, help="trusted local Hybrid settings JSON; never uploaded")
     p.set_defaults(func=cmd_web)
     p = sub.add_parser("stats", help="token use: Freehand, and Codex and Claude Code from their local logs")
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")

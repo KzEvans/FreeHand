@@ -1,0 +1,717 @@
+// This view only changes runtime state after an explicit form submission or task control.
+// Zoom, layout, filtering and ordinary inspection never dispatch model or tool work.
+(() => {
+  "use strict";
+  const ROOT = "", W = 226, H = 79, DX = 282, DY = 106;
+  const labels = {
+    queued: "待开始", pending: "待开始", running: "执行中", waiting_user: "等待用户",
+    waiting_resource: "等待资源", waiting_dependency: "等待依赖", quota_limited: "等待额度",
+    paused: "已暂停", partial: "部分完成", cancel_requested: "取消中", cancelled: "已取消",
+    failed: "失败", verified: "已验收", completed: "已完成", succeeded: "成功", complete: "已完成"
+  };
+  const statusText = s => labels[s] || String(s || "状态未知");
+  const key = s => String(s == null ? "" : s);
+  function edgeData(data) {
+    const tasks = data.tasks || [], ids = new Set(tasks.map(t => key(t.id)));
+    const children = new Map([[ROOT, []]]), taskBy = new Map(), parentOf = new Map();
+    for (const t of tasks) {
+      const id = key(t.id);
+      if (!id || taskBy.has(id)) continue;
+      const p = key(t.parent_id);
+      taskBy.set(id, t); parentOf.set(id, p && p !== id && ids.has(p) ? p : ROOT);
+      children.set(id, []);
+    }
+    for (const [id, parent] of parentOf) children.get(parent).push(id);
+    return {children, taskBy, parentOf};
+  }
+  function ageMs(t) {
+    if (typeof t === "number") return t < 1e11 ? t * 1000 : t;
+    return Date.parse(t);
+  }
+  function labelDate(t) {
+    const n = ageMs(t);
+    return Number.isFinite(n) ? new Date(n).toLocaleString("zh-CN", {hour12:false}) : "";
+  }
+  function scene(data, filter = {}, folded = new Set(), now = Date.now()) {
+    const {children, taskBy, parentOf} = edgeData(data);
+    const needle = String(filter.q || "").trim().toLocaleLowerCase();
+    const restricted = Boolean(needle || filter.status || filter.role || filter.days);
+    const visible = new Set([ROOT]), matches = new Set();
+    for (const [id, t] of taskBy) {
+      if (needle && ![id, t.title || ""].some(x => x.toLocaleLowerCase().includes(needle))) continue;
+      if (filter.status && filter.status !== t.status) continue;
+      if (filter.role && filter.role !== (t.role || "")) continue;
+      if (filter.days && !(ageMs(t.updated || t.created) >= now - Number(filter.days) * 86400000)) continue;
+      matches.add(id);
+      for (let x = id; x && !visible.has(x); x = parentOf.get(x)) visible.add(x);
+    }
+    const rows = [], pos = new Map(), stack = [[ROOT, 0, false]], visited = new Set();
+    let slot = 0, maxDepth = 0;
+    while (stack.length) {
+      const [id, depth, exit] = stack.pop(), kids = children.get(id) || [];
+      if (exit) {
+        const childYs = kids.filter(x => pos.has(x)).map(x => pos.get(x).y);
+        const y = childYs.length ? (childYs[0] + childYs[childYs.length - 1]) / 2 : 35 + slot++ * DY;
+        pos.set(id, {x: 35 + depth * DX, y});
+        continue;
+      }
+      if (visited.has(id) || !visible.has(id)) continue;
+      visited.add(id); maxDepth = Math.max(depth, maxDepth);
+      rows.push({id, depth, matched: matches.has(id), childCount:kids.length});
+      stack.push([id, depth, true]);
+      if (restricted || !folded.has(id)) {
+        for (let i = kids.length - 1; i >= 0; --i) stack.push([kids[i], depth+1, false]);
+      }
+    }
+    const hierarchy = rows.filter(r => r.id && pos.has(parentOf.get(r.id)))
+      .map(r => [parentOf.get(r.id), r.id]);
+    const dependencies = (data.dependencies || [])
+      .map(d => [key(d.depends_on), key(d.task_id)]).filter(([a,b]) => pos.has(a) && pos.has(b));
+    return {rows, pos, hierarchy, dependencies, taskBy, restricted, matches, parentOf, children,
+      width:maxDepth * DX + W + 70, height:Math.max(170, slot * DY + 54)};
+  }
+  function safeHref(value) {
+    try { const u = new URL(value); return ["https:", "http:"].includes(u.protocol) ? u.href : null; }
+    catch { return null; }
+  }
+  if (typeof module !== "undefined" && module.exports) module.exports = {scene, safeHref, statusText};
+  if (typeof document === "undefined") return;
+
+  const $ = id => document.getElementById(id);
+  const el = (tag, text, cls) => {
+    const n = document.createElement(tag);
+    if (text != null) n.textContent = String(text);
+    if (cls) n.className = cls;
+    return n;
+  };
+  const ns = (tag, attrs = {}, txt) => {
+    const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+    if (txt != null) n.textContent = String(txt);
+    return n;
+  };
+  const option = (v, title) => new Option(title, v);
+  const limited = (s, n) => {
+    const chars = [...String(s || "")]; return chars.length > n ? chars.slice(0,n-1).join("")+"…" : chars.join("");
+  };
+  const ui = {
+    projects:[], project:null, selected:ROOT, board:null, drawn:null, caps:[], snap:"", epoch:0, read:0,
+    after:null, formPending:false, pending:false, suppress:false, pausedRefresh:false, modalProject:null,
+    folded:new Set(), positions:{}, camera:null, list:matchMedia("(max-width:660px)").matches, viewUserSet:false,
+  };
+  const known = id => ui.board?.tasks?.some(t => key(t.id) === key(id));
+  function prefsKey() { return "freehand:hybrid:layout:v1:"+ui.project; }
+  function saveView() {
+    if (!ui.project) return;
+    try {
+      localStorage.setItem(prefsKey(), JSON.stringify({
+        folded:[...ui.folded], positions:ui.positions, camera:ui.camera, list:ui.viewUserSet ? ui.list : null
+      }));
+    } catch { /* storage may be disabled */ }
+  }
+  function restoreView() {
+    let o = {};
+    try { o = JSON.parse(localStorage.getItem(prefsKey()) || "{}"); } catch { /* no saved layout */ }
+    ui.folded = new Set(Array.isArray(o?.folded) ? o.folded.filter(v => typeof v==="string") : []);
+    ui.positions = Object.create(null);
+    for (const [id,p] of Object.entries(o?.positions || {})) {
+      if (p && [p.x,p.y].every(v => Number.isFinite(v) && Math.abs(v) <= 1e6)) ui.positions[id] = p;
+    }
+    const c = o?.camera;
+    ui.camera = c && [c.x,c.y,c.scale].every(Number.isFinite) && c.scale >= .05 && c.scale <= 3 ? c : null;
+    ui.viewUserSet = typeof o?.list === "boolean";
+    ui.list = ui.viewUserSet ? o.list : matchMedia("(max-width:660px)").matches;
+  }
+  async function api(path, data) {
+    const headers = {...(window.freehandAuthHeaders?.() || {})};
+    if (data !== undefined) headers["Content-Type"] = "application/json";
+    const r = await fetch("/api/hybrid/" + path, {
+      method:data === undefined ? "GET" : "POST", headers, cache:"no-store", redirect:"error",
+      ...(data !== undefined ? {body:JSON.stringify(data)} : {})
+    });
+    const result = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      if (r.status === 401 || (r.status === 403 && !result.error)) {
+        throw new Error("此会话未获授权。请从 Freehand 启动时提供的本机链接重新打开。");
+      }
+      throw new Error(result.error || result.message || "请求未完成（HTTP " + r.status + "）。");
+    }
+    return result;
+  }
+  function report(message, error = false) {
+    $("notice-text").textContent = message; $("notice").classList.toggle("error", error); $("notice").hidden = false;
+  }
+  function connection(ok) {
+    $("sync").dataset.ok = String(ok); $("sync").textContent = ok ? "已连接" : "已断开 · 显示最后一次记录";
+    $("add-task").disabled = !ui.project || !ok || !ui.board;
+  }
+  function busyControls() {
+    const locked = ui.pending || ui.formPending;
+    $("submit").disabled = locked;
+    $("dismiss").disabled = ui.formPending;
+    $("refresh").disabled = locked;
+    for (const b of document.querySelectorAll("#inspector button[data-mutation]")) {
+      b.disabled = locked || $("sync").dataset.ok !== "true";
+    }
+  }
+  function dictOptions(id, all, vals, label) {
+    const n = $(id), current = n.value;
+    n.replaceChildren(option("", all), ...[...new Set(vals.filter(Boolean))].sort()
+      .map(v => option(v,label ? label(v) : v)));
+    if ([...n.options].some(x=>x.value===current)) n.value=current;
+  }
+  async function loadProjects(wanted = ui.project) {
+    const epoch = ++ui.epoch;
+    try {
+      const data = await api("projects");
+      if (epoch !== ui.epoch) return;
+      ui.projects = data.projects || [];
+      const preferred = ui.projects.find(p => key(p.id) === key(wanted)) || ui.projects[0];
+      $("project").replaceChildren(...(ui.projects.length ? ui.projects.map(p=>option(key(p.id),p.name))
+        : [option("","尚无项目")]));
+      $("project").disabled = !ui.projects.length;
+      if (preferred) {
+        $("project").value = key(preferred.id);
+        if (key(preferred.id) !== ui.project) await switchProject(key(preferred.id));
+        else await loadBoard();
+      } else {
+        ui.project = null; ui.board = null; ui.selected=ROOT; connection(true); render();
+      }
+    } catch (e) {
+      if (epoch !== ui.epoch) return;
+      connection(false); report(e.message,true); render();
+    }
+  }
+  async function switchProject(id) {
+    ++ui.epoch; ++ui.read; ui.project = id; ui.board = null; ui.snap=""; ui.selected=ROOT;
+    for (const k of ["search","status-filter","role-filter","time-filter"]) $(k).value="";
+    restoreView(); render(); await loadBoard();
+  }
+  async function loadBoard() {
+    if (!ui.project) return;
+    const id = ui.project, epoch = ui.epoch, request = ++ui.read;
+    try {
+      const data = await api("board?project_id="+encodeURIComponent(id));
+      if (id !== ui.project || epoch !== ui.epoch || request !== ui.read) return;
+      if (key(data.project?.id) !== id || !Array.isArray(data.tasks)) throw new Error("项目数据未完整返回。");
+      const snap = JSON.stringify(data), wasOff = $("sync").dataset.ok!=="true";
+      connection(true); ui.board=data;
+      if (snap !== ui.snap || wasOff) {
+        ui.snap = snap;
+        if (ui.selected && !known(ui.selected)) ui.selected=ROOT;
+        dictOptions("status-filter","全部状态",data.tasks.map(t=>t.status),statusText);
+        dictOptions("role-filter","全部负责人",data.tasks.map(t=>t.role));
+        render();
+      }
+    } catch (e) {
+      if (id !== ui.project || epoch !== ui.epoch || request !== ui.read) return;
+      const wasOn=$("sync").dataset.ok!=="false"; connection(false); if (wasOn) report(e.message,true); render();
+    }
+  }
+  async function capabilities() {
+    try { const d = await api("capabilities"); ui.caps = d.runtimes || []; }
+    catch { ui.caps=[]; }  // Capability lookup is advisory; no optimistic guesses about models or quotas.
+  }
+  function filterSpec() {
+    return {q:$("search").value, status:$("status-filter").value,role:$("role-filter").value,days:$("time-filter").value};
+  }
+  function bttn(label, fn, cls = "", mutation = false) {
+    const b = el("button",label,cls); b.type="button";
+    if (mutation) b.dataset.mutation="1";
+    b.addEventListener("click", fn);
+    return b;
+  }
+  function centerpoint() {
+    const r = $("map").getBoundingClientRect();
+    return {w:Math.max(100,r.width),h:Math.max(100,r.height)};
+  }
+  function viewbox() {
+    if (!ui.camera || !ui.board) return;
+    const {w,h}=centerpoint(); const c=ui.camera;
+    $("map").setAttribute("viewBox", [c.x-w/(2*c.scale),c.y-h/(2*c.scale),w/c.scale,h/c.scale].join(" "));
+  }
+  function fit(save = true) {
+    if (!ui.drawn || ui.list) return;
+    const {pos} = ui.drawn;
+    if (!pos.size) return;
+    let x=Infinity,y=Infinity,xx=-Infinity,yy=-Infinity;
+    for (const p of pos.values()) { x=Math.min(x,p.x); y=Math.min(y,p.y); xx=Math.max(xx,p.x+W); yy=Math.max(yy,p.y+H); }
+    const {w,h}=centerpoint();
+    const k = Math.max(.05,Math.min(1.15,(w-48)/Math.max(1,xx-x),(h-90)/Math.max(1,yy-y)));
+    ui.camera = {x:(x+xx)/2, y:(y+yy)/2 + 12/k, scale:k}; viewbox(); if (save) saveView();
+  }
+  function jump(id) {
+    const target=ui.drawn?.pos.get(id);
+    if (target && !ui.list) {
+      ui.camera={x:target.x+W/2,y:target.y+H/2,scale:Math.max(.8,ui.camera?.scale || 1)};
+      viewbox(); saveView();
+    } else if (ui.list) {
+      [...$("tree").querySelectorAll("button[data-id]")].find(n=>n.dataset.id===id)?.scrollIntoView({block:"nearest"});
+    }
+  }
+  function zoom(f) {
+    if (!ui.camera) return;
+    ui.camera.scale=Math.min(3,Math.max(.05,ui.camera.scale*f)); viewbox(); saveView();
+  }
+  function nodeText(row) {
+    const t=ui.drawn.taskBy.get(row.id);
+    const att=(ui.board.attempts||[]).filter(a=>key(a.task_id)===row.id);
+    const active=att.find(a=>a.id===t?.active_attempt) || att[att.length-1];
+    const childTag= row.childCount ? (ui.folded.has(row.id) && !ui.drawn.restricted ? "▸ " : "▾ ") : "";
+    if (!t) return [childTag+"项目", ui.board.project.name, (ui.board.tasks.length)+" 个任务"];
+    const meta=[t.role || "未分派", active?.model || active?.runtime].filter(Boolean).join(" · ");
+    return [childTag+statusText(t.status), t.title || t.id, meta];
+  }
+  function shape() {
+    const g=ui.drawn, svg=$("map");
+    const defs=ns("defs"),marker=ns("marker",{id:"dep-arrow",viewBox:"0 0 9 9",refX:8,refY:4.5,
+      markerWidth:6,markerHeight:6,orient:"auto-start-reverse"});
+    marker.append(ns("path",{d:"M0,0 L9,4.5 L0,9 z",class:"dep-tip"})); defs.append(marker);
+    const frag=document.createDocumentFragment(); frag.append(defs);
+    for (const [a,b] of g.hierarchy) {
+      const p=g.pos.get(a),q=g.pos.get(b),m=(p.x+W+q.x)/2;
+      frag.append(ns("path",{class:"link",d:`M${p.x+W} ${p.y+H/2} C ${m} ${p.y+H/2}, ${m} ${q.y+H/2}, ${q.x} ${q.y+H/2}`}));
+    }
+    if ($("show-deps").checked) for (const [a,b] of g.dependencies) {
+      const p=g.pos.get(a),q=g.pos.get(b),mx=Math.max(p.x+W,q.x+W)+31;
+      frag.append(ns("path",{class:"link dep", "marker-end":"url(#dep-arrow)",
+        d:`M ${p.x+W} ${p.y+H*.69} C ${mx} ${p.y+H*.69}, ${mx} ${q.y+H*.69}, ${q.x+W+2} ${q.y+H*.69}`}));
+    }
+    for (const row of g.rows) {
+      const [kind,title,meta]=nodeText(row), p=g.pos.get(row.id), active=row.id===ui.selected;
+      const cls="node"+(!row.id?" root":"")+(active?" active":"")+(row.id&&!row.matched?" is-context":"");
+      const n=ns("g",{class:cls,role:"button",tabindex:"0","aria-label":title+"，"+kind,
+        "aria-pressed":String(active),"data-id":row.id,transform:`translate(${p.x} ${p.y})`});
+      n.append(ns("title",{},[title,kind,meta].join(" · ")),ns("rect",{width:W,height:H,rx:10,class:"node-card"}));
+      const s=key(g.taskBy.get(row.id)?.status);
+      if (row.id) n.append(ns("circle",{cx:17,cy:16,r:3.5,class:"node-led "+(s.startsWith("waiting_")?"wait":s)}));
+      n.append(ns("text",{x:row.id?26:14,y:21,class:"node-kind"},kind),
+        ns("text",{x:14,y:45,class:"node-title"},limited(title,14)),ns("text",{x:14,y:65,class:"node-meta"},limited(meta,23)));
+      frag.append(n);
+    }
+    svg.replaceChildren(frag);
+  }
+  function treeView() {
+    const frag=document.createDocumentFragment();
+    for (const row of ui.drawn.rows) {
+      const [kind,title]=nodeText(row), line=el("div",null,"tree-line");
+      const b=bttn("",()=>select(row.id));
+      b.dataset.id=row.id; b.setAttribute("aria-pressed",String(row.id===ui.selected));
+      if (row.id===ui.selected) b.classList.add("active");
+      const indent=el("span","· ".repeat(Math.min(row.depth,9)),"prefix");
+      indent.setAttribute("aria-hidden","true");
+      b.append(indent,el("span", title,"tree-title"),el("span",kind,"tag")); line.append(b); frag.append(line);
+    }
+    $("tree").replaceChildren(frag);
+  }
+  function select(id, locate = false) {
+    ui.selected=id; render();
+    if (locate) jump(id);
+  }
+  function render() {
+    const b=ui.board, total=b?.tasks?.length ?? 0;
+    $("project-title").textContent=b?.project?.name || "项目工作台";
+    $("subtitle").textContent=b ? "任务按项目归档。实线表示归属，虚线箭头指向依赖它的任务。"
+      : "以项目为起点，查看任务、执行记录和交付证据。";
+    $("summary").replaceChildren();
+    const count = pred => (b?.tasks || []).filter(t=>pred(t.status)).length;
+    for (const [v,label] of [[total,"全部任务"],[count(s=>s==="running"),"执行中"],
+      [count(s=>s==="quota_limited"||String(s).startsWith("waiting_")),"等待中"],
+      [count(s=>s==="verified"),"已验收"]]) {
+      const stat=el("span",null,"stat"); stat.append(el("b",b ? v : "—"),document.createTextNode(label)); $("summary").append(stat);
+    }
+    const filters=filterSpec(); const focus=document.activeElement;
+    const focusID = focus?.dataset?.id, beforeFocus=focus?.closest("#map, #tree");
+    const g=b ? scene(b,filters,ui.folded) : null; ui.drawn=g;
+    if (g) for (const id of g.pos.keys()) if (ui.positions[id]) g.pos.set(id,ui.positions[id]);
+    const noMatch=Boolean(g?.restricted && !g.matches.size), hasScene=Boolean(b) && !noMatch;
+    $("map-wrap").hidden=!hasScene || ui.list; $("tree").hidden=!hasScene || !ui.list;
+    $("canvas-bottom").hidden=!hasScene || ui.list; $("empty").hidden=hasScene;
+    $("clear").hidden = !(filters.q || filters.role || filters.days || filters.status);
+    $("view").setAttribute("aria-pressed",String(ui.list)); $("view").textContent=ui.list?"切换到导图":"层级列表";
+    $("add-task").disabled=!b || $("sync").dataset.ok!=="true";
+    if (!hasScene) {
+      const offline=$("sync").dataset.ok==="false";
+      const ready=$("sync").dataset.ok==="true";
+      $("empty-title").textContent=noMatch?"没有匹配的任务":offline?"本机服务未连接":ui.project || !ready?"正在加载项目":"从一个项目开始";
+      $("empty-copy").textContent=noMatch?"清除条件后可查看项目的完整层级。":offline?"恢复连接后可继续查看任务。":
+        ui.project || !ready?"":"先建立项目，再把任务、要求与产物放到同一张图上。";
+      $("empty-action").hidden=!noMatch && (!ready || Boolean(ui.project));
+      $("empty-action").textContent=noMatch?"清除筛选":"新建第一个项目";
+    } else {
+      if (ui.list) treeView(); else {
+        shape();
+        if (!ui.camera) fit(false); else viewbox();
+      }
+    }
+    if (beforeFocus && focusID != null && hasScene) {
+      const scope=ui.list?$("tree"):$("map");
+      [...scope.querySelectorAll("[data-id]")].find(n=>n.dataset.id===focusID)?.focus({preventScroll:true});
+    }
+    inspector(); busyControls();
+  }
+  function block(host, label, entries) {
+    host.append(el("h4",label)); const ul=el("ul");
+    for(const n of entries) { const li=el("li"); if (n instanceof Node) li.append(n); else li.textContent=String(n); ul.append(li); }
+    host.append(ul);
+  }
+  function dataRow(parent,k,v) {
+    if (v==null || v==="") return;
+    const d=el("div",null,"datum"); d.append(el("span",k,"datum-label"),el("span",v)); parent.append(d);
+  }
+  function wrappedAction(action) { return () => taskControl(action); }
+  function inspector() {
+    const box=$("inspector"), b=ui.board;
+    box.replaceChildren(el("p","NODE INSPECTOR","kicker"));
+    if (!b) { box.append(el("h3","项目详情"),el("p","加载项目后，在图中选择一个节点。","muted")); return; }
+    const g=ui.drawn, id=ui.selected,t=g?.taskBy.get(id);
+    const allEvents=b.timeline||b.events||[];
+    const events=Array.isArray(allEvents)?allEvents.filter(e=>!t || key(e.task_id)===id):[];
+    const nodes=g.children.get(id)||[];
+    box.append(el("h3",t?.title||b.project.name),el("span",t?statusText(t.status):"项目根节点","tag"));
+    if (!t && !b.tasks.length) box.append(el("p","还没有任务。添加第一个任务后，进展会出现在图上。","muted"));
+    const nav=el("div",null,"actions");
+    if (nodes.length) nav.append(bttn(ui.folded.has(id)?"展开子任务":"收起子任务",()=>{
+      if(ui.folded.has(id)) ui.folded.delete(id); else ui.folded.add(id);
+      saveView(); render(); if (g.restricted) report("筛选期间自动展开匹配路径；清除筛选后应用折叠状态。");
+    }));
+    nav.append(bttn(t?"＋ 子任务":"＋ 添加任务",()=>showForm("task"),"",true));
+    if(!t) nav.append(bttn("向主 bot 提问",()=>showForm("bot"),"primary",true),
+      bttn("仅记录留言",()=>showForm("message"),"",true), bttn("用量与时间线",projectHistory),
+      bttn("项目记忆",projectMemory), bttn("新建固定角色",()=>showForm("role"),"",true));
+    box.append(nav);
+    if (t) {
+      dataRow(box,"负责人",t.role||"未分派"); dataRow(box,"指令版本",t.revision);
+      dataRow(box,"更新",labelDate(t.updated)); dataRow(box,"任务编号",id); dataRow(box,"优先级",t.priority); dataRow(box,"等待原因",t.reason||t.wait_reason);
+      if (t.instruction) { box.append(el("h4","当前要求"),el("p",t.instruction,"note-body")); }
+      if (t.acceptance) { box.append(el("h4","验收条件"),el("p",t.acceptance,"note-body")); }
+      const deps=(b.dependencies||[]).filter(d=>key(d.task_id)===id);
+      if (deps.length) block(box,"依赖项",deps.map(d => {
+        const target=g.taskBy.get(key(d.depends_on));
+        return target? bttn(target.title+" · "+statusText(target.status),()=>reveal(key(target.id))) : key(d.depends_on);
+      }));
+      const actions=el("div",null,"actions");
+      actions.append(bttn("补充要求",()=>showForm("revise"),"",true),
+        bttn("调整优先级",()=>showForm("priority"),"",true),
+        bttn("指派角色",()=>showForm("assign"),"",true), bttn("新建临时角色",()=>showForm("role"),"",true));
+      if(t.status==="queued") actions.append(bttn("设置依赖",()=>showForm("dependency"),"",true));
+      if (!["running","cancel_requested","verified","cancelled"].includes(t.status)) {
+        actions.append(bttn("运行任务",()=>showForm("run"),"primary",true));
+      }
+      if (["running","queued","waiting_resource","quota_limited","waiting_user"].includes(t.status)) {
+        actions.append(bttn("暂停",wrappedAction("pause"),"",true));
+      }
+      if (t.status==="paused") actions.append(bttn("继续",wrappedAction("resume"),"",true));
+      if (!["verified","cancelled","cancel_requested"].includes(t.status)) {
+        actions.append(bttn("取消任务",()=>showForm("cancel"),"risk",true));
+      }
+      if (t.status==="partial") {
+        actions.append(bttn("记录验收",()=>showForm("verify"),"",true));
+      }
+      box.append(el("h4","任务操作"),actions);
+      const attempts=(b.attempts||[]).filter(a=>key(a.task_id)===id);
+      if (attempts.length) {
+        box.append(el("h4","执行历史"));
+        for (const a of [...attempts].reverse()) {
+          const det=el("details"); det.append(el("summary",[a.runtime,a.model,statusText(a.status)].filter(Boolean).join(" · ")));
+          dataRow(det,"执行编号",a.id); dataRow(det,"阶段",a.phase); dataRow(det,"请求模型",a.requested_model||a.model);
+          dataRow(det,"实际模型",a.effective_model||"未报告"); dataRow(det,"思考程度",a.effective_effort||a.effort||"未报告");
+          dataRow(det,"加速状态",a.effective_fast==null?"未报告":a.effective_fast?"开启":"关闭");
+          dataRow(det,"账户",a.account); dataRow(det,"会话",a.session_id); box.append(det);
+        }
+      }
+      const outputs=(b.artifacts||[]).filter(a=>key(a.task_id)===id);
+      const artifacts=[...outputs];
+      for (const e of events) if (e.kind==="artifact" && e.payload) artifacts.push(e.payload);
+      if (artifacts.length) block(box,"产物与来源",artifacts.map(a=>{
+        const url=safeHref(a.url || a.href || ""),name=a.title||a.name||a.path||a.id||"查看产物";
+        if (!url) return name;
+        const link=el("a",name); link.href=url; link.rel="noopener noreferrer"; link.target="_blank"; return link;
+      }));
+    } else {
+      dataRow(box,"项目编号",b.project.id); dataRow(box,"创建",labelDate(b.project.created));
+      dataRow(box,"直属任务",nodes.length); dataRow(box,"全部任务",b.tasks.length);
+    }
+    if (nodes.length) block(box,"直属任务",nodes.map(child=>{
+      const t=g.taskBy.get(child); return bttn(t.title+" · "+statusText(t.status),()=>reveal(child));
+    }));
+    if (events.length) {
+      box.append(el("h4","最近记录"));
+      const ol=el("ul");
+      for (const e of events.slice(-15).reverse()) {
+        const li=el("li"), details=el("details"),payload=e.payload || {};
+        const preview=payload.text || payload.message || payload.reason || payload.evidence || payload.instruction || "";
+        details.append(el("summary",String(e.kind||"事件")+" · "+limited(typeof preview==="string"?preview:labelDate(e.created),42)),
+          el("div",JSON.stringify(payload,null,2),"note-body")); li.append(details); ol.append(li);
+      }
+      box.append(ol);
+    }
+  }
+  function reveal(id) {
+    if (id===ROOT) {select(ROOT,true); return;}
+    if (!known(id)) return;
+    if (!ui.drawn?.pos.has(id)) {
+      for(const k of ["search","status-filter","role-filter","time-filter"]) $(k).value="";
+      const {parentOf}=edgeData(ui.board); const seen=new Set();
+      for(let p=parentOf.get(id);p!=null&&!seen.has(p);p=parentOf.get(p)) { seen.add(p); ui.folded.delete(p); }
+    }
+    select(id,true);
+  }
+  function field(name,label,kind="input",settings={}) {
+    const wrap=el("label"), nameEl=el("span",label), input=el(kind);
+    input.name=name; input.id="f-"+name; input.required=Boolean(settings.required);
+    if (kind==="select") {
+      for(const row of settings.options||[]) input.add(option(row[0],row[1]));
+    } else {
+      input.maxLength=settings.max||4096;
+      if (settings.placeholder) input.placeholder=settings.placeholder;
+    }
+    if (settings.value!=null) input.value=settings.value;
+    if (settings.disabled) input.disabled=true;
+    wrap.append(nameEl,input); $("fields").append(wrap); return input;
+  }
+  function runForm(t) {
+    const routes=ui.caps.length ? ui.caps.map(c=>[c.id,c.label || c.id])
+      : [["claude","Claude Code"],["agy","Antigravity"],["native","Freehand Native"]];
+    const route=field("runtime","运行时","select",{options:routes, value:"claude"});
+    const model=field("model","请求模型（本次任务）","input",
+      {value:"claude-opus-5-5",placeholder:"留空则采用已验证配置",max:200});
+    const effort=field("effort","请求思考程度","select",{options:[["","跟随运行时默认"]]});
+    field("fast","服务加速","select",{options:[["","关闭 · 仅订阅不使用额外 credits"]],disabled:true});
+    field("workspace","服务启动目录内的相对工作目录","input",{required:true,value:".",placeholder:"例如 . 或 apps/demo",max:1000});
+    field("instruction","本次要求","textarea",{required:true,value:t.instruction||t.title,max:16000});
+    const desc=el("p","","muted"); $("fields").append(desc);
+    function refreshRoute(initial=false) {
+      const cap=ui.caps.find(c=>c.id===route.value);
+      if (!initial) model.value=cap?.default_model || (route.value==="claude"?"claude-opus-5-5":"");
+      const models=cap?.models||[], spec=Array.isArray(models) ? models.find(m=>m.id===model.value) : models[model.value];
+      const allowed=spec?.efforts || (Array.isArray(cap?.efforts) ? cap.efforts : []);
+      const prev=effort.value;
+      effort.replaceChildren(option("","跟随运行时默认"),...allowed.filter(v=>typeof v==="string").map(v=>option(v,v)));
+      effort.disabled=!allowed.length;
+      if (allowed.includes(prev)) effort.value=prev;
+      desc.textContent=cap ? [cap.label||route.value, cap.status, cap.reason].filter(Boolean).join(" · ")
+        : "该运行时的本机能力尚未验证。未验证或额度受限时应保留任务等待，不改走付费通道。";
+    }
+    route.addEventListener("change",()=>refreshRoute());
+    model.addEventListener("input",()=>refreshRoute(true)); refreshRoute(true);
+  }
+  async function projectMemory() {
+    const project=ui.project, dlg=$("dialog");
+    if(!project || dlg.open)return;
+    $("dialog-title").textContent="项目记忆"; $("dialog-help").textContent="此处只读展示当前项目专用目录内的笔记。";
+    $("form-error").hidden=true; $("submit").hidden=true;
+    const note=el("div","正在读取…","muted"); $("fields").replaceChildren(note); dlg.showModal();
+    try {
+      const d=await api("memory?project_id="+encodeURIComponent(project));
+      if(!dlg.open||!note.isConnected||project!==ui.project)return;
+      const rows=d.notes || []; note.textContent=rows.length?"":"当前没有已索引的笔记。";
+      for(const r of rows){
+        const det=el("details");
+        det.append(el("summary",r.title||r.name||r.path||r.id),
+          el("p",r.body||r.text||r.summary||r.path||r.id,"note-body"));
+        dataRow(det,"版本",r.version);dataRow(det,"来源",r.source);dataRow(det,"状态",r.status);note.append(det);
+      }
+    } catch(e) {if(note.isConnected)note.textContent="项目记忆不可读："+e.message;}
+  }
+  async function projectHistory() {
+    const project=ui.project, dlg=$("dialog");
+    if(!project || ui.pending || dlg.open)return;
+    const params="?project_id="+encodeURIComponent(project);
+    $("dialog-title").textContent="项目时间线与用量"; $("dialog-help").textContent="各供应商的计数独立展示，不把缺失值视为零。";
+    $("fields").replaceChildren(); $("form-error").hidden=true; $("submit").hidden=true;
+    dlg.showModal();
+    const list=el("ol"), more=bttn("读取下一页",()=>readPage()), note=el("p","正在读取…","muted");
+    let cursor=0;
+    const wrap=$("fields"); wrap.append(note,list,more);
+    const current=()=>dlg.open && ui.project===project && more.isConnected;
+    async function readPage(){
+      more.disabled=true;
+      try {
+        const d=await api("timeline"+params+"&after="+cursor);
+        if(!current())return;
+        const rows=d.timeline||[];
+        for(const e of rows){const item=el("li"),info=el("details"); info.append(
+          el("summary",[labelDate(e.created),e.kind].filter(Boolean).join(" · ")),
+          el("p",JSON.stringify(e.payload ?? {},null,2),"note-body"));item.append(info);list.append(item);}
+        if(rows.length) cursor=rows.at(-1).cursor;
+        more.disabled=false;more.hidden=rows.length<100;
+      } catch(err){if(current()){more.disabled=false; report(err.message,true);}}
+    }
+    try {
+      const {usage}=await api("usage"+params);
+      if(current()){
+        note.textContent=usage?.length?"已记录的用量（按来源）":"当前没有可展示的用量记录。";
+        if(usage?.length) note.after(el("div",JSON.stringify(usage,null,2),"note-body"));
+      }
+    } catch(err){if(current())note.textContent="用量暂不可读："+err.message;}
+    if(current())await readPage();
+  }
+  async function showForm(type) {
+    if(ui.pending||ui.formPending) return;
+    $("submit").hidden=false; ui.modalProject=ui.project; const task=ui.selected, t=ui.drawn?.taskBy.get(task);
+    const descriptions={
+      project:["新建项目","项目是任务图的根节点；创建项目不会调用模型。","创建项目"],
+      task:["新建任务","先保存到项目导图，运行是一个单独的操作。","创建任务"],
+      dependency:["添加依赖","此任务需等待所选任务。层级关系不会因此改变。","保存依赖"],
+      revise:["补充任务要求","将要求作为新指令版本保存，原记录可追溯。","保存新要求"],
+      run:["运行任务","仅本次尝试使用下列设置。验证不通过时不应降级或自动付费。","开始执行"],
+      cancel:["取消此任务？","已发生的外部动作不会自动撤销。","确认取消"],
+      verify:["记录人工验收","请写明核查过什么、证据位置，以及验证结果。","提交验收"]
+    };
+    descriptions.role=[t?"新建临时角色":"新建固定角色",t?"仅该任务使用此角色。":"固定角色可重复指派，不会自动启动。","创建角色"];
+    descriptions.assign=["指派项目角色","只变更当前任务，不为查看角色启动模型。","保存指派"];
+    descriptions.priority=["任务优先级","修改任务的优先级数值，不会打断正在运行的尝试。","保存优先级"];
+    descriptions.bot=["向项目主 bot 提问","提交后会创建可跟踪的任务，并尝试通过已验证的订阅执行；不会自动付费。","发送并尝试执行"];
+    descriptions.message=["项目留言","写入项目时间线，不向运行时发送任务或启动模型。","保存留言"];
+    const [title,help,accept]=descriptions[type];
+    $("fields").replaceChildren(); $("form-error").hidden=true; $("dialog-title").textContent=title;
+    $("dialog-help").textContent=help; $("submit").textContent=accept; $("submit").className=type==="cancel"?"risk":"primary";
+    if(type==="project") field("name","项目名称","input",{required:true,max:180});
+    else if(type==="task") {
+      field("title","任务标题","input",{required:true,max:200});
+      field("parent_id","所属节点","select",{options:[["",ui.board.project.name+"（项目）"],
+        ...ui.board.tasks.map(x=>[key(x.id),x.title+" · "+limited(x.id,8)])],value:task});
+      field("role","负责人（可选）","input",{max:140,placeholder:"例如：代码验证"});
+    } else if(type==="dependency") {
+      const deps=new Set((ui.board.dependencies||[]).filter(x=>key(x.task_id)===task).map(x=>key(x.depends_on)));
+      const choices=ui.board.tasks.filter(x=>key(x.id)!==task&&!deps.has(key(x.id)));
+      if(!choices.length) { report("没有其他可添加的前置任务。"); return; }
+      field("depends_on","前置任务","select",{required:true,options:choices.map(x=>[key(x.id),x.title])});
+    } else if(type==="role") {
+      field("name","角色名","input",{required:true,max:160});
+      field("description","职责","textarea",{max:2000});
+    } else if(type==="priority") {
+      const f=field("priority","优先级","input",{required:true,value:String(t.priority??0)});
+      f.type="number"; f.step="1"; f.min="0";
+    } else if(type==="assign") {
+      const p=ui.project, selected=ui.selected;
+      try {
+        const d=await api("roles?project_id="+encodeURIComponent(p));
+        if(p!==ui.project||selected!==ui.selected||$("dialog").open)return;
+        const opts=(d.roles || []).filter(r=>!r.archived && (r.kind==="fixed"||r.task_id===selected));
+        field("role_id","角色","select",{options:[["","未分派"],...opts.map(r=>[r.id,r.name])],
+          value:t.role_id || ""});
+      } catch(e){report(e.message,true);return;}
+    }
+    else if(type==="message"||type==="bot") field("text",type==="bot"?"问题或任务":"留言","textarea",{required:true,max:16000});
+    else if(type==="revise") field("instruction","新要求","textarea",{required:true,max:16000});
+    else if(type==="verify") field("evidence","验收证据","textarea",{required:true,max:8000});
+    else if(type==="run") runForm(t);
+    ui.after={type,task,project:ui.project,revision:t?.revision,version:t?.version,requestId:crypto.randomUUID()};
+    $("dialog").showModal(); ($("fields").querySelector("input,textarea,select")||$("dismiss")).focus();
+  }
+  async function submitForm(e) {
+    e.preventDefault();
+    if(ui.formPending||ui.pending || !ui.after) return;
+    const {type,task,project,revision,version,requestId}=ui.after;
+    if(project!==ui.project) { $("dialog").close(); report("项目已切换，请在目标项目重新打开操作。",true); return; }
+    const values=Object.fromEntries([...new FormData($("form"))].map(([k,v])=>[k,String(v).trim()]));
+    const missing=[...$("fields").querySelectorAll("[required]")].find(x=>!values[x.name]);
+    if(missing) {missing.focus(); $("form-error").textContent="请填写非空内容。"; $("form-error").hidden=false; return;}
+    ui.formPending=true; busyControls();
+    try {
+      let res;
+      if(type==="project") res=await api("projects",values);
+      if(type==="task") res=await api("tasks",{...values,project_id:project,parent_id:values.parent_id||null,role:values.role||null});
+      if(type==="message") res=await api(type,{...values,project_id:project});
+      if(type==="bot") res=await api(type,{...values,project_id:project,request_id:requestId});
+      if(type==="role") res=await api("roles",{...values,project_id:project,
+        kind:task?"temporary":"fixed",task_id:task||null});
+      if(type==="priority") res=await api("priority",{task_id:task,priority:Number(values.priority),version});
+      if(type==="assign") res=await api("assign-role",{task_id:task,role_id:values.role_id||null,version});
+      if(type==="run") res=await api("run",{...values,task_id:task,request_id:requestId});
+      if(type==="revise"||type==="dependency") res=await api(type,{...values,task_id:task});
+      if(type==="verify") res=await api(type,{...values,task_id:task,revision});
+      if(type==="cancel") res=await api("control",{task_id:task,action:"cancel"});
+      $("dialog").close(); ui.after=null;
+      report((type==="run"||type==="bot")? (res?.reason || "已提交执行请求，请以任务状态和证据为准。")
+        : type==="cancel"?"已提交取消请求。":"已保存。");
+      if(type==="project") await loadProjects(key(res?.project?.id??res?.id) || undefined);
+      else {
+        if(type==="task"||type==="bot") ui.selected=key(res?.task?.id??res?.id);
+        await loadBoard();
+        if((type==="task"||type==="bot") && ui.selected) reveal(ui.selected);
+      }
+    } catch(err) {
+      $("form-error").textContent=err.message+" 请先刷新确认状态，不会自动重试。"; $("form-error").hidden=false;
+    } finally { ui.formPending=false;busyControls(); }
+  }
+  async function taskControl(action) {
+    if(ui.pending||ui.formPending||!ui.selected) return;
+    const id=ui.selected; ui.pending=true; busyControls();
+    try { await api("control",{task_id:id,action}); report("已提交，请以最新任务状态为准。"); await loadBoard(); }
+    catch(e){report(e.message+" 不会自动重试。",true);}
+    finally {ui.pending=false;busyControls();}
+  }
+  function clearFilters() {
+    for (const id of ["search","status-filter","role-filter","time-filter"]) $(id).value="";
+    render();
+  }
+  $("form").addEventListener("submit",submitForm);
+  $("dialog").addEventListener("cancel",e=>{if(ui.formPending)e.preventDefault();});
+  $("dialog").addEventListener("close",()=>{if (!$("dialog").open) ui.after=null;});
+  $("dismiss").onclick=()=>{if(!ui.formPending)$("dialog").close();};
+  $("notice-close").onclick=()=>{$("notice").hidden=true;};
+  $("add-project").onclick=()=>showForm("project"); $("add-task").onclick=()=>showForm("task");
+  $("refresh").onclick=()=>loadProjects(); $("project").onchange=e=>switchProject(e.target.value);
+  $("empty-action").onclick=()=>{if(ui.board)clearFilters();else showForm("project");};
+  $("clear").onclick=clearFilters;
+  for (const id of ["search","status-filter","role-filter","time-filter","show-deps"]) {
+    $(id).addEventListener(id==="search"?"input":"change",render);
+  }
+  $("view").onclick=()=>{ui.list=!ui.list;ui.viewUserSet=true;saveView();render();};
+  $("zoom-in").onclick=()=>zoom(1.22); $("zoom-out").onclick=()=>zoom(1/1.22);
+  $("fit").onclick=()=>fit(); $("locate").onclick=()=>{if(ui.selected)reveal(ui.selected);else jump(ROOT);};
+  const svg=$("map");
+  svg.addEventListener("keydown",e=>{
+    const n=e.target.closest("[data-id]"); if(!n) return; const id=n.dataset.id;
+    if(["Enter"," "].includes(e.key)){e.preventDefault();select(id);}
+    if(["ArrowDown","ArrowUp","ArrowLeft","ArrowRight","Home","End"].includes(e.key)){
+      e.preventDefault();const g=ui.drawn,ids=g.rows.map(r=>r.id),i=ids.indexOf(id);
+      const target={ArrowDown:ids[Math.min(ids.length-1,i+1)],ArrowUp:ids[Math.max(0,i-1)],
+        ArrowLeft:g.parentOf.get(id)??ROOT,ArrowRight:g.children.get(id)?.[0]??id,Home:ROOT,End:ids.at(-1)}[e.key];
+      reveal(target); [...svg.querySelectorAll("g.node")].find(node=>node.dataset.id===target)?.focus();
+    }
+  });
+  let gesture=null;
+  svg.addEventListener("pointerdown",e=>{
+    if(!ui.camera||e.button!==0||!e.isPrimary)return;
+    const n=e.target.closest("[data-id]"),id=n?.dataset.id;
+    gesture={pid:e.pointerId,sx:e.clientX,sy:e.clientY,camera:{...ui.camera},id,p:id!=null?{...ui.drawn.pos.get(id)}:null,
+      moving:false};
+    svg.setPointerCapture(e.pointerId);
+  });
+  svg.addEventListener("pointermove",e=>{
+    if(!gesture||e.pointerId!==gesture.pid)return;
+    const f=gesture.camera.scale,rawX=e.clientX-gesture.sx,rawY=e.clientY-gesture.sy;
+    if(!gesture.moving && Math.abs(rawX)+Math.abs(rawY)<5) return;
+    gesture.moving=true;svg.classList.add("moving");
+    if(gesture.id==null) {
+      ui.camera={...gesture.camera,x:gesture.camera.x-rawX/f,y:gesture.camera.y-rawY/f}; viewbox();
+    } else {
+      const p={x:gesture.p.x+rawX/f,y:gesture.p.y+rawY/f};
+      ui.positions[gesture.id]=p; ui.drawn.pos.set(gesture.id,p);shape();
+    }
+  });
+  function endGesture(e) {
+    if(!gesture||e.pointerId!==gesture.pid)return;
+    const {moving,id}=gesture; gesture=null; svg.classList.remove("moving");
+    if(svg.hasPointerCapture(e.pointerId))svg.releasePointerCapture(e.pointerId);
+    if(moving)saveView();
+    else if(e.type==="pointerup"&&id!=null){
+      select(id);[...svg.querySelectorAll("g.node")].find(n=>n.dataset.id===id)?.focus({preventScroll:true});
+    }
+  }
+  svg.addEventListener("pointerup",endGesture); svg.addEventListener("pointercancel",endGesture);
+  svg.addEventListener("click",e=>{
+    // AT or keyboard can dispatch a click without pointer events.
+    const n=e.target.closest("[data-id]"); if(!e.detail && n)select(n.dataset.id);
+  });
+  svg.addEventListener("wheel",e=>{if(e.ctrlKey || e.metaKey) {e.preventDefault();zoom(e.deltaY<0?1.1:1/1.1);}},
+    {passive:false});
+  new ResizeObserver(()=>viewbox()).observe($("map-wrap"));
+  matchMedia("(max-width:660px)").addEventListener("change",e=>{if(!ui.viewUserSet){ui.list=e.matches;render();}});
+  setInterval(()=>{if(!document.hidden && !$("dialog").open && !ui.pending && !gesture)loadBoard();},9000);
+  Promise.all([loadProjects(),capabilities()]);
+})();
