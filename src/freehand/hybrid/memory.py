@@ -17,7 +17,7 @@ import re
 import stat
 import sys
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 _ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -34,6 +34,13 @@ _REVIEW_PENDING = 32
 _REVIEW_CLOSED = 64
 _REVIEW_BYTES = 160 * 1024
 _REVIEW_ACTIONS = {"pending", "publishing", "applied", "rejected", "dismissed"}
+_AUTO_CATEGORIES = {"evidence", "fact", "hypothesis", "skill"}
+_AUTO_TRIGGERS = {"verified_result", "user_correction"}
+_AUTO_CAP = 8
+_AUTO_RETENTION_DAYS = 7
+_AUTO_RECEIPT_BYTES = 256 * 1024
+_AUTO_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,179}\Z")
+_AUTO_REVIEWER = "verified memory maintenance"
 _SECRET = re.compile(
     r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
     r"|\b(?:authorization|proxy-authorization|set-cookie|cookie)\s*:\s*\S+"
@@ -556,6 +563,126 @@ class VaultMemory:
         except FileNotFoundError:
             return False
 
+    def maintain(self, project_id, *, enabled=False, trigger=None, event_id=None, task_id=None,
+                 evidence=(), candidates=(), max_daily_writes=3):
+        """Apply bounded, versioned ordinary notes from a verified *host* event.
+
+        The trusted caller checks that evidence belongs to the currently verified
+        task and supplies only explicit extracted findings. Never expose this as a
+        worker tool or populate it with a raw transcript. No model or timer is used.
+        """
+        _project(project_id)
+        if enabled is not True:
+            return _maintenance_result("disabled")
+        if type(max_daily_writes) is not int or not 0 <= max_daily_writes <= _AUTO_CAP:
+            raise ValueError("invalid automatic memory write cap")
+        if not isinstance(trigger, str) or trigger not in _AUTO_TRIGGERS:
+            raise ValueError("automatic maintenance requires a verified completion or correction")
+        if not all(isinstance(item, str) and _AUTO_ID.fullmatch(item) for item in (event_id, task_id)):
+            raise ValueError("invalid maintenance event or task ID")
+        if not isinstance(candidates, (list, tuple)) or len(candidates) > 3:
+            raise ValueError("provide up to three explicit maintenance candidates")
+        if not candidates:
+            return _maintenance_result("no_candidates")
+        refs = _maintenance_evidence(task_id, evidence)
+        event = _hash(_review_json([project_id, trigger, task_id, event_id]))
+        prepared = [_maintenance_candidate(project_id, item, refs, event) for item in candidates]
+        # One observed event has one immutable candidate bundle. Unknown outcomes
+        # stay visible; no background retry can reinvoke writes or recreate a note.
+        distinct = {_review_digest(item): item for item in prepared}
+        digest = _hash(_review_json(sorted(distinct)))
+        if max_daily_writes == 0:
+            return _maintenance_result("budget_exhausted")
+        day = _now()[:10]
+        with self._maintenance_area(project_id) as journal:
+            state = _maintenance_load(journal, day)
+            if day < state["day"]:
+                return _maintenance_result("blocked", reason="clock_moved_back")
+            rows = state["entries"]
+            if event in rows:
+                prior = rows[event]
+                if prior["digest"] != digest:
+                    raise MemoryConflict("maintenance event was already bound to a different candidate bundle")
+                return _maintenance_result("replayed", previous_status=prior["status"], results=prior["results"])
+            spent = sum(row["reserved"] for row in rows.values() if row["day"] == day)
+            if spent + len(distinct) > max_daily_writes:
+                return _maintenance_result("budget_exhausted")
+            cutoff = (date.fromisoformat(day) - timedelta(days=_AUTO_RETENTION_DAYS - 1)).isoformat()
+            rows = {key: row for key, row in rows.items() if row["day"] >= cutoff}
+            entry = dict(digest=digest, day=day, reserved=len(distinct), status="in_progress", results=[])
+            rows[event] = entry
+            state = dict(day=day, entries=rows)
+            # Reserve every attempted write before touching a candidate or its Markdown.
+            _maintenance_save(journal, state)
+            for key in sorted(distinct):
+                result = self._apply_maintenance(project_id, distinct[key], refs)
+                entry["results"].append(result)
+                _maintenance_save(journal, state)
+            writes = sum(row["status"] == "applied" for row in entry["results"])
+            deferred = any(row["status"] in {"blocked", "uncertain"} for row in entry["results"])
+            if deferred:
+                entry["status"] = "partial" if writes else "blocked"
+            else:
+                entry["status"] = "applied" if writes else "no_change"
+            _maintenance_save(journal, state)
+            return _maintenance_result(entry["status"], writes=writes, results=entry["results"])
+
+    @contextlib.contextmanager
+    def _maintenance_area(self, project):
+        import fcntl
+
+        _project(project)
+        # Use a separate directory lock: the review and note writers acquire the
+        # project lock and must never call back into the maintenance journal.
+        with contextlib.ExitStack() as stack:
+            fd = stack.enter_context(self._vault())
+            for part in (self.directory, "projects", project, ".maintenance"):
+                fd = stack.enter_context(_dir(fd, part, create=True))
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield fd
+
+    def _apply_maintenance(self, project, item, evidence):
+        note_id, base = item["note_id"], item["base_version"]
+        staged = None
+        try:
+            if item["kind"] == "update":
+                current = self.read(project, note_id)
+                scope = current["applies_to"] if item["inherit_scope"] else item["applies_to"]
+                if current["status"] in _INACTIVE | {"confirmed"} or current["applies_to"] != scope:
+                    return {"status": "blocked", "reason": "protected_or_changed_scope", "note_id": note_id}
+                item = dict(item, applies_to=scope)
+                if current["version"] != base or current["category"] != item["category"]:
+                    return {"status": "blocked", "reason": "stale_base", "note_id": note_id}
+                if item["body"] == current["body"] and item["proposed_status"] == current["status"]:
+                    return {"status": "unchanged", "note_id": note_id}
+            else:
+                with self._area(project) as root:
+                    for existing, _, _ in self._scan(root, project):
+                        keys = ("body", "category", "applies_to")
+                        if all(item[k] == existing[k] for k in keys):
+                            return {"status": "unchanged", "note_id": existing["id"]}
+            staged = self.stage_candidate(project, kind=item["kind"], category=item["category"], body=item["body"],
+                                          source=item["source"], evidence=evidence, note_id=note_id,
+                                          expected_version=base, status=item["proposed_status"],
+                                          applies_to=item["applies_to"], reason=item["reason"])
+            ref = staged["id"]
+            if staged["status"] != "pending":
+                return {"status": "blocked", "reason": "candidate_already_reviewed", "candidate_id": ref}
+            result = self.apply_candidate(project, ref, expected_digest=staged["digest"], reviewer=_AUTO_REVIEWER)
+            note = result["note"]
+            if not note or result["candidate"]["reviewer"] != _AUTO_REVIEWER:
+                return {"status": "unchanged", "candidate_id": ref}
+            return {"status": "applied", "candidate_id": ref, "note_id": note["id"], "version": note["version"]}
+        except (KeyError, ValueError, OSError) as error:
+            ref = staged["id"] if staged else None
+            state = "uncertain" if isinstance(error, OSError) else "blocked"
+            if ref:
+                with contextlib.suppress(OSError, ValueError, KeyError):
+                    if self.read_candidate(project, ref)["status"] == "publishing":
+                        state = "uncertain"
+            return {"status": state, "reason": "publication_needs_review" if state == "uncertain" else "not_published",
+                    "candidate_id": ref}
+
     def history(self, project_id, note_id):
         """Explicit history only; never used as current data or as fallback after deletion."""
         _id(note_id)
@@ -732,6 +859,107 @@ def _show_review(row, *, detail=True):
                   result_version=row.get("result_version"), resolved_at=row.get("resolved_at"),
                   resolved_by=row.get("resolved_by"))
     return result
+
+
+def _maintenance_evidence(task_id, evidence):
+    if not isinstance(evidence, (list, tuple)) or not 1 <= len(evidence) <= 8:
+        raise ValueError("automatic maintenance requires explicit versioned evidence")
+    proof = rf"task:{re.escape(task_id)}:revision:[1-9][0-9]{{0,15}}"
+    artifact = r"(?:artifact|verification):[A-Za-z0-9_.:-]{1,120}@[0-9a-f]{64}"
+    refs = sorted({_review_text(item, "evidence reference", 240) for item in evidence})
+    if (sum(bool(re.fullmatch(proof, ref)) for ref in refs) != 1
+            or any(not re.fullmatch(proof, ref) and not re.fullmatch(artifact, ref) for ref in refs)):
+        raise ValueError("maintenance evidence needs the verified revision of the same task")
+    return refs
+
+
+def _maintenance_candidate(project, value, evidence, event):
+    keys = {"kind", "category", "body", "source", "note_id", "expected_version", "status", "applies_to", "reason"}
+    if not isinstance(value, dict) or set(value) - keys:
+        raise ValueError("maintenance accepts explicit ordinary notes, not logs, tool actions or policy")
+    category = value.get("category")
+    if not isinstance(category, str) or category not in _AUTO_CATEGORIES:
+        raise ValueError("only ordinary facts, evidence, hypotheses and skill notes may be maintained automatically")
+    status = "hypothesis" if category == "hypothesis" else "verified"
+    if value.get("status") not in (None, status):
+        raise ValueError("maintenance cannot promote, retire or disable a claimed note")
+    reason = _review_text(value.get("reason", ""), "reason", 550, blank=True)
+    # Namespacing the candidate by event keeps this automation separate from the
+    # manually staged queue and ties the history to one approved evidence scope.
+    reason = f"{reason} | verified event {event}" if reason else f"verified event {event}"
+    payload = _review_payload(project, value.get("kind"), value.get("body"), value.get("source"), evidence,
+                              category, value.get("note_id"), value.get("expected_version"), status,
+                              value.get("applies_to", ""), reason)
+    return dict(payload, inherit_scope=value.get("kind") == "update" and "applies_to" not in value)
+
+
+def _maintenance_result(status, *, writes=0, results=(), **more):
+    return dict(status=status, writes=writes, provider_calls=0, results=list(results), **more)
+
+
+def _maintenance_load(directory, day):
+    try:
+        fd = os.open("receipt.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    except FileNotFoundError:
+        return dict(day=day, entries={})
+    with os.fdopen(fd, "rb") as stream:
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1 or found.st_size > _AUTO_RECEIPT_BYTES:
+            raise MemoryConflict("invalid maintenance journal")
+        data = stream.read(_AUTO_RECEIPT_BYTES + 1)
+    try:
+        if len(data) > _AUTO_RECEIPT_BYTES:
+            raise ValueError
+        state = json.loads(data)
+        date.fromisoformat(state["day"])
+        entries = state["entries"]
+        if not isinstance(entries, dict) or len(entries) > _AUTO_CAP * _AUTO_RETENTION_DAYS:
+            raise ValueError
+        for key, item in entries.items():
+            _version(key)
+            _version(item["digest"])
+            if date.fromisoformat(item["day"]) > date.fromisoformat(state["day"]):
+                raise ValueError
+            if type(item["reserved"]) is not int or not 1 <= item["reserved"] <= 3:
+                raise ValueError
+            if (not isinstance(item["results"], list) or len(item["results"]) > item["reserved"]
+                    or item["status"] not in {"in_progress", "applied", "partial", "blocked", "no_change"}):
+                raise ValueError
+            for result in item["results"]:
+                _maintenance_check_result(result)
+        return state
+    except (TypeError, KeyError, ValueError) as error:
+        raise MemoryConflict("maintenance journal cannot be verified") from error
+
+
+def _maintenance_check_result(result):
+    reasons = {"protected_or_changed_scope", "stale_base", "candidate_already_reviewed",
+               "publication_needs_review", "not_published"}
+    if (not isinstance(result, dict) or set(result) - {"status", "reason", "candidate_id", "note_id", "version"}
+            or result["status"] not in {"applied", "unchanged", "blocked", "uncertain"}):
+        raise ValueError("malformed maintenance result")
+    if "reason" in result and result["reason"] not in reasons:
+        raise ValueError("unknown maintenance result reason")
+    if result.get("candidate_id") is not None:
+        _version(result["candidate_id"])
+    if "note_id" in result:
+        _id(result["note_id"])
+    if "version" in result:
+        _version(result["version"])
+
+
+def _maintenance_save(directory, value):
+    temp = ".receipt-" + uuid.uuid4().hex
+    data = _review_json(value)
+    if len(data) > _AUTO_RECEIPT_BYTES:
+        raise ValueError("maintenance journal exceeds its retention budget")
+    _new_file(directory, temp, data)
+    try:
+        os.replace(temp, "receipt.json", src_dir_fd=directory, dst_dir_fd=directory)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp, dir_fd=directory)
+    os.fsync(directory)
 
 
 def handoff_context(checkpoint, *, project_id, stable_rules, recent_refs=(), changes=(), same_session=False,

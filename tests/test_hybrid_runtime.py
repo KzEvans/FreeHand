@@ -148,7 +148,7 @@ def test_missing_resume_evidence_and_model_drift_cannot_complete(fake):
 
 
 @pytest.mark.parametrize("cfg", [
-    {}, {"useG1Credits": True}, {"useG1Credits": False, "modelProvider": "gemini"},
+    {"useG1Credits": None}, {"useG1Credits": True}, {"useG1Credits": False, "modelProvider": "gemini"},
     {"useG1Credits": False, "gcp": {"project": "private"}}, {"useG1Credits": False, "customModelsConfig": {"test": 1}},
     {"useG1Credits": False, "toolPermission": "always-proceed"}, {"useG1Credits": False, "allowNonWorkspaceAccess": True},
 ])

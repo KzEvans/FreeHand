@@ -3,12 +3,15 @@
 Discovery never launches a program. Paths to trusted, already installed binaries are supplied
 by the desktop operator, not by a task or a web request. No installer, arbitrary script, MCP
 method, OS permission grant, profile/account switch or driver daemon management is exposed.
+The optional Edge check records only a targeted footprint and a local operator's verification;
+it never opens a page or installs an extension.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -26,6 +29,10 @@ from urllib.parse import urlsplit
 
 CUA_DOC = "https://cua.ai/docs/cua-driver/reference/cli"
 EGO_DOC = "https://github.com/citrolabs/ego-lite/tree/main/package/ego-browser/skill-body"
+EDGE_ADDONS_HOST = "microsoftedge.microsoft.com"
+_EDGE_ID = re.compile(r"[a-p]{32}")
+_EDGE_REF = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}")
+_EDGE_PROFILE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 BINARIES = {"cua": "cua-driver", "ego": "ego-browser"}
 # name: (mutating, description, required argument names)
 _CATALOG = {
@@ -57,6 +64,12 @@ CREATE TABLE IF NOT EXISTS fh_tool_artifact(
   action TEXT PRIMARY KEY, path TEXT NOT NULL, bytes INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS fh_tool_image(
   action TEXT PRIMARY KEY, path TEXT NOT NULL, bytes INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS fh_tool_edge_handoff(
+  id TEXT PRIMARY KEY, host TEXT NOT NULL, task TEXT NOT NULL, attempt TEXT NOT NULL,
+  digest TEXT NOT NULL, review TEXT NOT NULL, before_proof TEXT NOT NULL,
+  after_proof TEXT, state TEXT NOT NULL, at REAL NOT NULL, UNIQUE(host,task,attempt));
+CREATE UNIQUE INDEX IF NOT EXISTS fh_tool_edge_pending
+  ON fh_tool_edge_handoff(host) WHERE state='manual_unverified';
 """
 _UNRESOLVED = ("dispatching", "sent_unverified", "unknown")
 
@@ -195,6 +208,106 @@ def _command(name, params, scope, lease):
     return ["nodejs"], script + f"await p.goto({_json(url)});\n"
 
 
+def edge_store_url(url, extension_id):
+    """Normalize an official Edge Add-ons listing for exactly this extension ID, without network I/O."""
+    if not isinstance(extension_id, str) or not _EDGE_ID.fullmatch(extension_id):
+        raise ToolBlocked("expected a 32-character Edge extension ID (a–p)")
+    if (not isinstance(url, str) or len(url) > 2048 or "\\" in url
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)):
+        raise ToolBlocked("invalid Edge Add-ons URL")
+    try:
+        parts = urlsplit(url)
+    except ValueError as err:
+        raise ToolBlocked("invalid Edge Add-ons URL") from err
+    path = rf"/addons/detail/(?:[a-zA-Z0-9_-]{{1,160}}/)?{extension_id}/?"
+    if parts.scheme != "https" or parts.netloc.lower() != EDGE_ADDONS_HOST or not re.fullmatch(path, parts.path):
+        raise ToolBlocked("use the official HTTPS Edge Add-ons detail page for the exact extension ID")
+    # Discard aliases, queries and fragments, not only tracking values that are known today.
+    return f"https://{EDGE_ADDONS_HOST}/addons/detail/{extension_id}/"
+
+
+def _edge_ref(value, field):
+    if not isinstance(value, str) or not _EDGE_REF.fullmatch(value):
+        raise ToolBlocked(f"invalid {field}; use a short reference, not raw content")
+    return value
+
+
+def _edge_directory(path, *, parent=None):
+    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
+        raise ToolBlocked("safe local Edge profile inspection is unavailable on this system")
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+
+
+@dataclass(frozen=True)
+class _EdgeProfile:
+    path: Path
+    file_id: tuple[int, int]
+
+    @property
+    def fingerprint(self):
+        return hashlib.sha256(_json([str(self.path), self.file_id]).encode()).hexdigest()
+
+    @classmethod
+    def pin(cls, directory):
+        path = Path(directory)
+        if not path.is_absolute():
+            raise ToolBlocked("configure an absolute dedicated Edge Profile directory")
+        try:
+            path = path.resolve(strict=True)
+            if path in {Path(path.anchor), Path.home().resolve()}:
+                raise ToolBlocked("configure a dedicated Edge Profile, not a root or home directory")
+            fd = _edge_directory(path)
+            try:
+                stat = os.fstat(fd)
+                return cls(path, (stat.st_dev, stat.st_ino))
+            finally:
+                os.close(fd)
+        except (OSError, RuntimeError) as err:
+            raise ToolBlocked("configured Edge Profile is unavailable") from err
+
+    def footprint(self, extension_id):
+        """Stat only Extensions/<expected ID>; no enumeration, manifests, settings or cookies."""
+        try:
+            profile = _edge_directory(self.path)
+        except OSError as err:
+            raise ToolBlocked("configured Edge Profile changed or is unavailable") from err
+        try:
+            stat = os.fstat(profile)
+            if self.file_id != (stat.st_dev, stat.st_ino):
+                raise ToolBlocked("configured Edge Profile identity changed; check it before proceeding")
+            try:
+                extensions = _edge_directory("Extensions", parent=profile)
+                try:
+                    os.close(_edge_directory(extension_id, parent=extensions))
+                    return "present"
+                finally:
+                    os.close(extensions)
+            except FileNotFoundError:
+                return "not_observed"
+            except OSError:
+                return "unknown"
+        finally:
+            os.close(profile)
+
+
+def _edge_digest(value):
+    return hashlib.sha256(_json(value).encode()).hexdigest()
+
+
+def _fresh_edge_proof(proof, not_before=None):
+    age = time.time() - proof["observed_at"]
+    if not -5 <= age <= 120 or (not_before is not None and proof["observed_at"] < not_before):
+        raise ToolBlocked("record a fresh observation in the dedicated Edge Profile")
+
+
+def _edge_outcome(proof):
+    if proof["observed_state"] == "enabled":
+        return "accepted" if proof["feature_check"] == "passed" else "installed_feature_unverified"
+    if proof["observed_state"] == "disabled":
+        return "installed_disabled"
+    return "not_installed"
+
+
 class ToolBridge:
     """The caller owns task authorization; a lease coordinates, but never grants, authority.
 
@@ -202,7 +315,7 @@ class ToolBridge:
     before another write. Actions in flight at crash remain ambiguous, never auto-replayed.
     """
 
-    def __init__(self, db_path, *, binaries=None, host="local", timeout=15, artifacts_root=None):
+    def __init__(self, db_path, *, binaries=None, host="local", timeout=15, artifacts_root=None, edge_profiles=None):
         self.host = _text(host, "local host id")
         self.timeout = max(0.1, min(120, float(timeout)))
         self.binaries = {}
@@ -217,6 +330,14 @@ class ToolBridge:
         if str(db_path) != ":memory:":
             descriptor = os.open(db_path, os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
             os.close(descriptor)
+        self.edge_profiles = {}
+        for alias, directory in (edge_profiles or {}).items():
+            if not isinstance(alias, str) or not _EDGE_PROFILE.fullmatch(alias):
+                raise ToolBlocked("invalid dedicated Edge Profile alias")
+            profile = _EdgeProfile.pin(directory)
+            if any(profile.file_id == p.file_id for p in self.edge_profiles.values()):
+                raise ToolBlocked("do not register the same Edge Profile under multiple aliases")
+            self.edge_profiles[alias] = profile
         self._lock = threading.RLock()
         self._db = sqlite3.connect(db_path, isolation_level=None, timeout=5, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
@@ -247,6 +368,9 @@ class ToolBridge:
             raise ToolBlocked("not the configured local host")
         key = uuid.uuid4().hex
         with self._tx() as db:
+            if db.execute("SELECT 1 FROM fh_tool_edge_handoff WHERE host=? AND state='manual_unverified'",
+                          (self.host,)).fetchone():
+                raise ToolBlocked("browser/desktop under manual control for a pending Edge handoff")
             for row in db.execute("SELECT scope FROM fh_tool_hold UNION ALL "
                                   "SELECT scope FROM fh_tool_lease WHERE state='active'"):
                 if scope.conflicts(_scope(row[0])):
@@ -416,6 +540,154 @@ class ToolBridge:
                                       "type": "application/octet-stream", "bytes": size}
             return result
 
+    def _edge_profile(self, alias):
+        if not isinstance(alias, str) or alias not in self.edge_profiles:
+            raise ToolBlocked("pin a dedicated Edge Profile in trusted local configuration")
+        return self.edge_profiles[alias]
+
+    def edge_status(self, profile, extension_id):
+        """Passive footprint; only Edge itself and a functional check can establish acceptance."""
+        if not isinstance(extension_id, str) or not _EDGE_ID.fullmatch(extension_id):
+            raise ToolBlocked("invalid Edge extension ID")
+        pinned = self._edge_profile(profile)
+        return {"profile": profile, "extension_id": extension_id, "file_footprint": pinned.footprint(extension_id),
+                "status": "needs_browser_observation", "details_url": f"edge://extensions/?id={extension_id}"}
+
+    def edge_review(self, task_id, attempt_id, profile, extension_id, store_url):
+        """Show exactly the local target and store listing the operator can approve."""
+        task_id = _edge_ref(task_id, "task id")
+        attempt_id = _edge_ref(attempt_id, "attempt id")
+        store = edge_store_url(store_url, extension_id)
+        review = dict(self.edge_status(profile, extension_id), host=self.host, task_id=task_id, attempt_id=attempt_id,
+                      profile_fingerprint=self._edge_profile(profile).fingerprint, store_url=store)
+        return dict(review, digest=_edge_digest(review))
+
+    def _edge_proof(self, review, observed_profile, observed_extension_id, observed_state,
+                    evidence, observed_at, feature_check):
+        pinned = self._edge_profile(review["profile"])
+        if (not isinstance(observed_profile, (str, Path)) or Path(observed_profile) != pinned.path
+                or pinned.fingerprint != review["profile_fingerprint"]):
+            raise ToolBlocked("observed Profile Path from edge://version does not match the reviewed dedicated Profile")
+        if observed_extension_id != review["extension_id"]:
+            raise ToolBlocked("the observed Edge extension ID does not match the reviewed target")
+        if observed_state not in ("enabled", "disabled", "absent"):
+            raise ToolBlocked("confirm enabled, disabled or absent in the target Edge Profile; unknown is not evidence")
+        if (feature_check not in ("not_run", "failed", "passed")
+                or (observed_state != "enabled" and feature_check != "not_run")):
+            raise ToolBlocked("record the functional check separately for the enabled target extension")
+        if type(observed_at) not in (int, float) or not 0 < observed_at < 1e11:
+            raise ToolBlocked("invalid observation timestamp")
+        return {"source": "local_operator", "observed_state": observed_state, "observed_at": observed_at,
+                "evidence": _edge_ref(evidence, "evidence reference"), "feature_check": feature_check}
+
+    @staticmethod
+    def _edge_result(row, *, replay=False, include_manual=False):
+        review = json.loads(row["review"])
+        result = {"id": row["id"], "state": row["state"], "replay": replay,
+                  "task_id": row["task"], "attempt_id": row["attempt"], "profile": review["profile"],
+                  "extension_id": review["extension_id"], "details_url": review["details_url"],
+                  "observation": json.loads(row["after_proof"] or row["before_proof"]), "automatic_dispatch": False}
+        if include_manual and row["state"] == "manual_unverified":
+            result["store_url"] = review["store_url"]
+            result["next"] = "local_operator_only; verify the Profile, listing and prompts before acting"
+        return result
+
+    def edge_handoff(self, action_id, review, *, approval_digest=None, observed_profile, observed_extension_id,
+                     observed_state, evidence, observed_at, feature_check="not_run"):
+        """Record one approved, local-only handoff; never open the store or install an extension."""
+        _edge_ref(action_id, "action id")
+        if not isinstance(review, dict) or set(review) != {
+            "task_id", "attempt_id", "host", "profile", "extension_id", "profile_fingerprint", "details_url",
+            "store_url", "file_footprint", "status", "digest",
+        }:
+            raise ToolBlocked("use the reviewed task/attempt target")
+        proof = self._edge_proof(review, observed_profile, observed_extension_id, observed_state,
+                                evidence, observed_at, feature_check)
+        if self.host != review["host"]:
+            raise ToolBlocked("this Edge review is bound to a different host")
+        if observed_state == "absent" and (
+            not isinstance(approval_digest, str) or not isinstance(review["digest"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", approval_digest)
+            or not hmac.compare_digest(approval_digest, review["digest"])
+        ):
+            raise ToolBlocked("separately approve this exact reviewed task, attempt, Profile, listing and target ID")
+        digest = _edge_digest([review, approval_digest, proof])
+        with self._tx() as db:
+            existing = db.execute("SELECT * FROM fh_tool_edge_handoff WHERE id=?", (action_id,)).fetchone()
+            if existing:
+                if existing["digest"] != digest:
+                    raise ToolBlocked("Edge action id reused with different target, approval or evidence")
+                return self._edge_result(existing, replay=True)
+            task, attempt = review["task_id"], review["attempt_id"]
+            actual = self.edge_review(task, attempt, review["profile"], review["extension_id"], review["store_url"])
+            if actual != review:
+                raise ToolBlocked("review target or footprint changed; review and observe again")
+            _fresh_edge_proof(proof)
+            state = _edge_outcome(proof)
+            if observed_state == "absent":
+                if review["file_footprint"] != "not_observed":
+                    raise ToolBlocked("local footprint is present or uncertain; do not reinstall without resolving it")
+                pending_scopes = db.execute(
+                    "SELECT scope FROM fh_tool_hold UNION ALL SELECT scope FROM fh_tool_lease WHERE state='active'")
+                if any(_scope(row["scope"]).host == self.host for row in pending_scopes):
+                    raise ToolBlocked("release ongoing local automation or manual control before Edge handoff")
+                if db.execute("SELECT 1 FROM fh_tool_edge_handoff WHERE host=? AND state='manual_unverified'",
+                              (self.host,)).fetchone():
+                    raise ToolBlocked("an Edge handoff is already waiting for local verification")
+                unresolved = db.execute("""
+                    SELECT l.scope,a.name FROM fh_tool_action a JOIN fh_tool_lease l ON l.id=a.lease
+                    WHERE a.state IN ('dispatching','sent_unverified','unknown')""")
+                if any(_scope(row["scope"]).host == self.host and _CATALOG[row["name"]][0] for row in unresolved):
+                    raise ToolBlocked("reconcile uncertain local actions before Edge handoff")
+                state = "manual_unverified"
+            try:
+                db.execute("""
+                    INSERT INTO fh_tool_edge_handoff(id,host,task,attempt,digest,review,before_proof,state,at)
+                    VALUES(?,?,?,?,?,?,?,?,?)""",
+                           (action_id, self.host, task, attempt, digest, _json(review),
+                            _json(proof), state, time.time()))
+            except sqlite3.IntegrityError as err:
+                raise ToolBlocked("Edge result exists for this task attempt; recover it, do not replay") from err
+            row = db.execute("SELECT * FROM fh_tool_edge_handoff WHERE id=?", (action_id,)).fetchone()
+            return self._edge_result(row, include_manual=True)
+
+    def edge_inspect(self, action_id):
+        """Recover a local task-bound record without repeating or reissuing the handoff."""
+        _edge_ref(action_id, "action id")
+        with self._tx() as db:
+            row = db.execute("SELECT * FROM fh_tool_edge_handoff WHERE id=? AND host=?",
+                             (action_id, self.host)).fetchone()
+            if not row:
+                raise ToolBlocked("unknown local Edge action")
+            return self._edge_result(row)
+
+    def edge_accept(self, action_id, *, observed_profile, observed_extension_id, observed_state,
+                    evidence, observed_at, feature_check="not_run"):
+        """End manual handoff only after observing the same target again, not a click or driver exit."""
+        _edge_ref(action_id, "action id")
+        with self._tx() as db:
+            row = db.execute("SELECT * FROM fh_tool_edge_handoff WHERE id=? AND host=?",
+                             (action_id, self.host)).fetchone()
+            if not row:
+                raise ToolBlocked("unknown local Edge action")
+            review = json.loads(row["review"])
+            proof = self._edge_proof(review, observed_profile, observed_extension_id, observed_state,
+                                    evidence, observed_at, feature_check)
+            status = self.edge_status(review["profile"], review["extension_id"])
+            if row["after_proof"] == _json(proof):
+                return self._edge_result(row, replay=True)
+            if row["state"] != "manual_unverified":
+                raise ToolBlocked("this Edge handoff is already resolved; never repeat the action")
+            _fresh_edge_proof(proof, not_before=row["at"])
+            if proof["evidence"] == json.loads(row["before_proof"])["evidence"]:
+                raise ToolBlocked("provide new, post-handoff evidence")
+            if observed_state == "absent" and status["file_footprint"] != "not_observed":
+                raise ToolBlocked("local footprint is present or uncertain; re-check the target")
+            db.execute("UPDATE fh_tool_edge_handoff SET state=?,after_proof=? WHERE id=?",
+                       (_edge_outcome(proof), _json(proof), action_id))
+            row = db.execute("SELECT * FROM fh_tool_edge_handoff WHERE id=?", (action_id,)).fetchone()
+            return self._edge_result(row)
+
     def inspect(self, owner):
         """A bounded recovery list: no raw arguments, credentials or window contents."""
         _text(owner, "task or attempt id")
@@ -449,6 +721,8 @@ def main(argv=None):
     parser.add_argument("--cua", help="absolute path to trusted, installed cua-driver (dispatch only)")
     parser.add_argument("--ego", help="absolute path to trusted, installed ego-browser (dispatch only)")
     parser.add_argument("--artifacts", help="existing private output directory (optional)")
+    parser.add_argument("--edge-profile", action="append", default=[], metavar="ALIAS=/PROFILE/PATH",
+                        help="an explicitly dedicated, existing Edge Profile (not discovered automatically)")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("catalog").add_argument("query", nargs="?", default="")
     commands.add_parser("help").add_argument("name")
@@ -471,6 +745,25 @@ def main(argv=None):
     verify.add_argument("action_id")
     verify.add_argument("outcome", choices=("applied", "not_applied"))
     verify.add_argument("evidence", help="verified target-state evidence reference")
+    edge_status = commands.add_parser("edge-status")
+    edge_status.add_argument("profile")
+    edge_status.add_argument("extension_id")
+    edge_review = commands.add_parser("edge-review")
+    for name in ("task_id", "attempt_id", "profile", "extension_id", "store_url"):
+        edge_review.add_argument(name)
+    commands.add_parser("edge-inspect").add_argument("action_id")
+    for name in ("edge-handoff", "edge-accept"):
+        command = commands.add_parser(name)
+        command.add_argument("action_id")
+        if name == "edge-handoff":
+            command.add_argument("review", help="JSON returned by edge-review")
+            command.add_argument("--approval-digest", help="approve this exact reviewed target (manual step only)")
+        command.add_argument("--observed-profile", required=True, help="Profile Path shown on edge://version")
+        command.add_argument("--observed-extension-id", required=True)
+        command.add_argument("--observed-state", required=True, choices=("enabled", "disabled", "absent"))
+        command.add_argument("--observed-at", required=True, type=float, help="observation time, Unix seconds")
+        command.add_argument("--evidence", required=True, help="opaque local evidence reference (no raw content)")
+        command.add_argument("--feature-check", choices=("not_run", "failed", "passed"), default="not_run")
     args = parser.parse_args(argv)
     if args.command == "catalog":
         result = tool_catalog(args.query)
@@ -484,8 +777,14 @@ def main(argv=None):
             parser.error("--db is required for this command")
         bridge = None
         try:
+            profiles = {}
+            for value in args.edge_profile:
+                alias, sep, directory = value.partition("=")
+                if not sep or alias in profiles:
+                    raise ToolBlocked("configure each dedicated Edge Profile using a unique ALIAS=/absolute/path")
+                profiles[alias] = directory
             bridge = ToolBridge(args.db, binaries={k: getattr(args, k) for k in BINARIES if getattr(args, k)},
-                                artifacts_root=args.artifacts)
+                                artifacts_root=args.artifacts, edge_profiles=profiles)
             scope = Scope(**json.loads(args.scope)) if hasattr(args, "scope") else None
             if args.command == "acquire":
                 result = {"lease": bridge.acquire(args.owner, scope)}
@@ -503,6 +802,22 @@ def main(argv=None):
             elif args.command == "reconcile":
                 bridge.reconcile(args.action_id, args.outcome, args.evidence)
                 result = {"state": args.outcome}
+            elif args.command == "edge-status":
+                result = bridge.edge_status(args.profile, args.extension_id)
+            elif args.command == "edge-review":
+                result = bridge.edge_review(args.task_id, args.attempt_id, args.profile,
+                                            args.extension_id, args.store_url)
+            elif args.command == "edge-inspect":
+                result = bridge.edge_inspect(args.action_id)
+            elif args.command in {"edge-handoff", "edge-accept"}:
+                proof = {key: getattr(args, key) for key in (
+                    "observed_profile", "observed_extension_id", "observed_state", "observed_at", "evidence",
+                    "feature_check")}
+                if args.command == "edge-handoff":
+                    result = bridge.edge_handoff(args.action_id, json.loads(args.review),
+                                                 approval_digest=args.approval_digest, **proof)
+                else:
+                    result = bridge.edge_accept(args.action_id, **proof)
             elif args.command == "inspect":
                 result = bridge.inspect(args.owner)
             else:

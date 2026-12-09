@@ -30,7 +30,8 @@
     <button type="button" aria-label="关闭提示" id="notice-close">×</button></div>
   <section class="panel" aria-label="任务工作区">
     <div class="panel-head"><div><p class="kicker">工作区 / 01</p><h2>任务导图</h2></div>
-      <div class="panel-actions"><button id="view" type="button" aria-pressed="false">层级列表</button>
+      <div class="panel-actions"><button id="open-chat" type="button" disabled>项目聊天</button>
+        <button id="view" type="button" aria-pressed="false">层级列表</button>
         <button class="primary" type="button" id="add-task" disabled>＋ 新建任务</button></div>
     </div>
     <section id="summary" class="summary" aria-label="项目统计"></section>
@@ -73,6 +74,31 @@
     <div class="dialog-actions"><button type="button" id="dismiss">返回</button>
       <button class="risk" type="button" id="reject-plan" hidden>驳回计划</button>
       <button class="primary" id="submit" type="submit">保存</button></div>
+  </form>
+</dialog>
+<dialog id="chat-dialog" aria-labelledby="chat-title" aria-describedby="chat-help">
+  <header class="chat-head">
+    <div><p class="kicker">项目会话</p><h2 id="chat-title"></h2></div>
+    <button type="button" id="close-chat">关闭</button>
+  </header>
+  <p id="chat-help" class="muted">用当前项目的聊天记录继续讨论，只生成文字，不执行工具或创建计划。</p>
+  <button type="button" id="chat-older" hidden>更早消息</button>
+  <div id="chat-scroll" tabindex="0" role="log" aria-label="项目聊天记录">
+    <ol id="chat-messages"></ol>
+  </div>
+  <p id="chat-state" class="muted" role="status"></p>
+  <form id="chat-form">
+    <div class="chat-settings">
+      <label>模型<select id="chat-model" name="model" disabled><option value="">已配置的默认模型</option></select></label>
+      <label>思考程度<select id="chat-effort" name="effort" disabled><option value="">默认</option></select></label>
+    </div>
+    <label for="chat-text">聊天消息</label>
+    <textarea id="chat-text" name="text" aria-describedby="chat-help" maxlength="16000" rows="3" required></textarea>
+    <div class="chat-actions">
+      <button type="button" id="chat-plan">转到拟定计划</button>
+      <button type="button" id="chat-refresh">刷新消息</button>
+      <button type="submit" id="chat-send" class="primary">发送聊天</button>
+    </div>
   </form>
 </dialog>
 <noscript>此工作台需要启用 JavaScript。</noscript>

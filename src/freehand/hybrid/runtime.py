@@ -12,6 +12,7 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,10 +23,36 @@ from threading import Event
 from typing import Iterator
 
 DEFAULTS = {"native": None, "claude": "claude-opus-5-5", "agy": "gemini-4-neon"}
-EFFORTS = {"claude": ("low", "medium", "high", "xhigh", "max"), "agy": ("low", "medium", "high", "xhigh")}
 MINIMUM = {"claude": (2, 1, 318), "agy": (1, 5, 22)}
+_LOW_HIGH = ("low", "medium", "high")
+_EXTRA = (*_LOW_HIGH, "xhigh")
+_MAX = (*_EXTRA, "max")
+_CLAUDE_MODELS = "https://code.claude.com/docs/en/model-config#adjust-effort-level"
+_CLAUDE_FAST = "https://code.claude.com/docs/en/fast-mode#requirements"
+_GOOGLE_MODELS = "https://antigravity.google/docs/cli/headless/#select-a-model-effort-or-agent"
+_NATIVE_MODELS = "https://developers.openai.com/api/docs/guides/reasoning"
+_FAST_MODELS = frozenset(("claude-opus-5-5", "claude-opus-5", "claude-fable-5-2"))
+# This is the documented control surface, never evidence that this machine's account can run a model.
+_MODELS = {
+    "native": {"gpt-6.2-astra": (_MAX, None), "gpt-6.2-sol": (_MAX, None)},
+    "claude": {
+        **dict.fromkeys(("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"),
+                        (_MAX, "medium")),
+        **dict.fromkeys(("claude-opus-5", "claude-sonnet-5", "claude-opus-4-8"), (_MAX, "high")),
+        "claude-opus-4-7": (_MAX, "xhigh"),
+        **dict.fromkeys(("claude-opus-4-6", "claude-sonnet-4-6"), ((*_LOW_HIGH, "max"), "high")),
+        "claude-haiku-4-5-20251001": ((), None),
+    },
+    "agy": {
+        "gemini-4-neon": (_EXTRA, "medium"),
+        "gemini-4-carbon": (_LOW_HIGH, "medium"),
+        "gemini-4-hydrogen": (_EXTRA, "medium"),
+    },
+}
 MAX_FRAME = 2 * 1024 * 1024
 MAX_OUTPUT = 24 * 1024 * 1024
+_REMOTE_CACHE_LIMIT = 4096
+_AGY_QUOTA_TIMEOUT = 25
 _USAGE_KEYS = ("input_tokens", "output_tokens", "thinking_tokens", "total_tokens",
                "cache_read_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 _VERSION = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
@@ -42,12 +69,61 @@ _TEXT_SETTINGS = {
 }
 
 
+def _google_variant(model):
+    for base, (efforts, _) in _MODELS["agy"].items():
+        if model == base:
+            return base, None
+        for effort in efforts:
+            if model == f"{base}-{effort}":
+                return base, effort
+    return model, None
+
+
+def fast_control(runtime: str, model: str | None = None) -> dict:
+    """No accelerated option is permitted by the current subscription-only policy."""
+    if runtime == "claude":
+        if model in _MODELS["claude"] and model not in _FAST_MODELS:
+            status, reason = "unsupported", "This Claude model does not provide the documented Fast mode."
+        else:
+            status, reason = "budget_blocked", "Claude Fast uses extra usage credits; this workbench prohibits them."
+        source = _CLAUDE_FAST
+    elif runtime == "agy":
+        status = "unsupported"
+        reason = "Standalone Antigravity CLI has no documented same-model Fast tier here; Flash and lower effort are not Fast."
+        source = _GOOGLE_MODELS
+    elif runtime == "native":
+        status = "unverified"
+        reason = "Priority/Fast for the FreeHand ChatGPT Business route is unverified. API and Codex support do not prove it."
+        source = "https://developers.openai.com/api/docs/guides/fast-mode"
+    else:
+        raise ValueError("Unknown runtime")
+    return {"enabled": False, "status": status, "reason": reason, "source": source}
+
+
+def model_capability(runtime: str, model: str) -> dict | None:
+    """Describe documented, model-scoped controls without probing or reading account files."""
+    if runtime not in _MODELS:
+        raise ValueError("Unknown runtime")
+    base, pinned = _google_variant(model) if runtime == "agy" else (model, None)
+    info = _MODELS[runtime].get(base)
+    if info is None:
+        return None
+    efforts, default = info
+    return {"id": model, "model": base, "efforts": [pinned] if pinned else list(efforts),
+            "documented_default_effort": pinned or default, "entitlement": "unverified",
+            "effort_source": {"claude": _CLAUDE_MODELS, "agy": _GOOGLE_MODELS, "native": _NATIVE_MODELS}[runtime],
+            "fast_control": fast_control(runtime, base)}
+
+
 def registry() -> list[dict]:
     """Static control descriptors, not a claim that an account or entitlement is available."""
     names = {"native": "FreeHand Native", "claude": "Claude Code", "agy": "Antigravity CLI"}
     plans = {"native": "ChatGPT Business", "claude": "Claude Pro", "agy": "Google AI Pro"}
     return [{"id": key, "runtime": key, "name": names[key], "account": plans[key], "default_model": model,
-             "efforts": list(EFFORTS.get(key, ())), "fast": False, "verified": False,
+             "efforts": model_capability(key, model)["efforts"] if model else [], "fast": False,
+             "fast_control": fast_control(key, model), "verified": False,
+             "minimum_cli_version": ".".join(map(str, MINIMUM[key])) if key in MINIMUM else None,
+             "models": [model_capability(key, slug) for slug in _MODELS[key]],
              "billing": "subscription_only"} for key, model in DEFAULTS.items()]
 
 
@@ -58,23 +134,24 @@ def _child_env(runtime, proposal_only=False):
     # Never search the requested project or a relative PATH component for a CLI binary.
     env["PATH"] = os.pathsep.join(p for p in env.get("PATH", os.defpath).split(os.pathsep) if os.path.isabs(p))
     if runtime == "claude":
-        env.update(CLAUDE_CODE_DISABLE_FAST_MODE="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
+        env.update(CLAUDE_CODE_DISABLE_FAST_MODE="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
+                   CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK="1", CLAUDE_CODE_DISABLE_ULTRATHINK="1")
         if proposal_only:
             env.pop("TMPDIR", None)
             env.update(CLAUDE_CODE_SAFE_MODE="1", CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING="1",
-                       CLAUDE_CODE_DISABLE_FILE_MENTIONS="1",
+                       CLAUDE_CODE_DISABLE_FILE_MENTIONS="1", CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS="1",
                        CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS="1", CLAUDE_CODE_DISABLE_TERMINAL_TITLE="1",
                        CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL="1",
-                       CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK="1", CLAUDE_CODE_DISABLE_SHELL_HEAD_START="1",
+                       CLAUDE_CODE_DISABLE_SHELL_HEAD_START="1",
                        ENABLE_CLAUDEAI_MCP_SERVERS="false")
     return env
 
 
-def _query(argv, cwd, env):
+def _query(argv, cwd, env, *, timeout=5):
     """Keep helper stderr/auth JSON private; expose only the allowlisted fields in probe()."""
     try:
         p = subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, timeout=5, check=False)
+                           stderr=subprocess.DEVNULL, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if p.returncode or len(p.stdout) > MAX_FRAME:
@@ -96,8 +173,19 @@ def _google_settings(env):
             data = handle.read(MAX_FRAME + 1)
         if len(data) > MAX_FRAME:
             return None
-        cfg = _object(data)
-    except (OSError, UnicodeError):
+        def unique_object(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("Duplicate settings key")
+                result[key] = value
+            return result
+
+        def reject_constant(_):
+            raise ValueError("Invalid JSON settings constant")
+
+        cfg = json.loads(data, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    except (OSError, ValueError, RecursionError):
         return None
     return cfg if isinstance(cfg, dict) else None
 
@@ -106,7 +194,7 @@ def _quota_fields(value, depth=0):
     # Do not forward unknown CLI fields that might contain account identifiers/credentials.
     if depth > 8:
         return None
-    names = {"groups", "quotas", "quota", "limits", "modelGroups", "model_groups", "modelGroup",
+    names = {"groups", "buckets", "quotas", "quota", "limits", "modelGroups", "model_groups", "modelGroup",
              "model_group", "group", "name", "label", "limit", "limit_type", "limitType", "displayName",
              "display_name", "remaining", "remaining_fraction", "remainingFraction", "remaining_percent",
              "remainingPercent", "remainingPercentage", "remainingCount", "remaining_count", "reset_time",
@@ -120,6 +208,23 @@ def _quota_fields(value, depth=0):
     return None
 
 
+def _agy_quota(reply):
+    if isinstance(reply, dict) and "command" in reply:
+        command = reply.get("command")
+        usage = reply.get("usage")
+        # Recent official CLI versions wrap a local /usage command in a turn-shaped zero-cost envelope.
+        if (reply.get("status") != "SUCCESS" or type(reply.get("num_turns")) is not int or reply["num_turns"] != 0
+                or not isinstance(command, dict) or command.get("name") not in {"usage", "/usage"}
+                or not isinstance(usage, dict) or any(type(n) is not int or n != 0 for n in usage.values())):
+            return None
+        reply = command.get("data")
+    if isinstance(reply, dict) and (reply.get("error") or reply.get("is_error")
+                                    or str(reply.get("status", "")).upper() in {"ERROR", "FAILED"}):
+        return None
+    filtered = _quota_fields(reply)
+    return filtered if filtered else None
+
+
 def probe(runtime: str, cwd: Path | str) -> dict:
     """Read only local CLI version/auth status or subscription quota; no login, model or config edit."""
     if runtime not in DEFAULTS:
@@ -131,7 +236,8 @@ def probe(runtime: str, cwd: Path | str) -> dict:
 
 def _probe(runtime, cwd, env, exe):
     result = {"runtime": runtime, "installed": False, "version": None, "auth": "unknown",
-              "quota": None, "overages": "unknown", "observed_at": time.time(), "ready": False}
+              "quota": None, "overages": "unknown", "observed_at": time.time(), "ready": False,
+              "fast_control": fast_control(runtime)}
     if runtime == "native":
         return dict(result, installed=True, reason="Native subscription authentication is checked by its own runner")
     if not exe:
@@ -160,18 +266,23 @@ def _probe(runtime, cwd, env, exe):
         return dict(result, reason="Explicit local Google subscription configuration required", code="auth")
     if cfg.get("toolPermission") == "always-proceed" or cfg.get("allowNonWorkspaceAccess") is True:
         return dict(result, reason="Unrestricted tool or workspace permissions are not allowed", code="permission")
-    # Google ships false by default, but don't claim that an absent/unreadable policy is verified.
-    if cfg.get("useG1Credits") is not False:
+    # A known CLI version uses its documented default for an omitted key in a valid settings object.
+    # This isn't evidence for the separate Google-account overage setting.
+    # https://antigravity.google/docs/cli/reference/#configuration-keys-settingsjson
+    has_credit_setting = "useG1Credits" in cfg
+    if has_credit_setting and cfg["useG1Credits"] is not False:
         return dict(result, overages="on" if cfg.get("useG1Credits") is True else "unknown",
-                    reason="Set Use AI Credits off explicitly before using this adapter", code="budget")
-    result["overages"] = "local_off"
-    data = _object(_query([exe, "usage", "--json"], cwd, env))
+                    reason="Use AI Credits must be off; enabled or invalid local value", code="budget")
+    result["overages"] = "local_off" if has_credit_setting else "local_default_off"
+    credit_reason = ("Use AI Credits is explicitly off" if has_credit_setting else
+                     "Use AI Credits is off by the documented CLI default")
+    data = _object(_query([exe, "usage", "--json"], cwd, env, timeout=_AGY_QUOTA_TIMEOUT))
     # This command is documented as unsupported for API-key login. Require a real non-error response.
-    if not isinstance(data, (dict, list)) or not data or (isinstance(data, dict) and
-            (data.get("error") or data.get("is_error") or str(data.get("status", "")).upper() in ("ERROR", "FAILED"))):
-        return dict(result, reason="Subscription quota probe unavailable")
-    return dict(result, auth="subscription", quota=_quota_fields(data) or None, ready=True,
-                reason="Confirm account scope and AI Credit Overages = Never")
+    quota = _agy_quota(data)
+    if not isinstance(quota, (dict, list)) or not quota:
+        return dict(result, reason=f"Subscription quota probe unavailable. {credit_reason}.")
+    return dict(result, auth="subscription", quota=quota, ready=True,
+                reason=f"{credit_reason}. Confirm account scope and AI Credit Overages = Never.")
 
 
 def _event(kind, **data):
@@ -183,9 +294,17 @@ def _problem(kind, reason):
                   code=kind, reason=reason)
 
 
+class _RuntimeGuard(ValueError):
+    def __init__(self, code, reason, **observed):
+        super().__init__(reason)
+        self.code = code
+        self.observed = observed
+
+
 def _category(value):
     code = str(value).lower()
-    for word, key in (("rate_limit", "quota"), ("rate limit", "quota"), ("429", "quota"), ("quota", "quota"),
+    for word, key in (("billing", "budget"), ("credits_required", "quota"),
+                      ("rate_limit", "quota"), ("rate limit", "quota"), ("429", "quota"), ("quota", "quota"),
                       ("auth", "auth"), ("401", "auth"), ("permission", "permission"), ("403", "permission"),
                       ("network", "network"), ("timeout", "network"), ("overload", "network")):
         if word in code:
@@ -210,16 +329,17 @@ def _plan(runtime, model, effort, fast, resume_id, proposal_only=False):
         raise ValueError("Text-only mode requires Claude and cannot resume any session")
     if runtime not in ("claude", "agy"):
         raise ValueError("Use the native runner for FreeHand tasks")
-    if fast:
-        raise ValueError("Fast is not permitted by the subscription-only policy")
     if not isinstance(model, str) or not _MODEL.fullmatch(model):
         raise ValueError("Supply an explicit supported provider model ID")
+    if type(fast) is not bool or fast:
+        raise ValueError(fast_control(runtime, model)["reason"])
     if runtime == "claude" and not model.startswith("claude-"):
         raise ValueError("Only named first-party Claude models are permitted")
-    if runtime == "agy" and not model.startswith("gemini-"):
+    if runtime == "agy" and (not model.startswith("gemini-") or "orchestrator" in model):
         raise ValueError("Choose a standalone first-party Gemini model")
-    if effort is not None and effort not in EFFORTS[runtime]:
-        raise ValueError("This reasoning level is not supported by the adapter")
+    capability = model_capability(runtime, model)
+    if effort is not None and (capability is None or effort not in capability["efforts"]):
+        raise ValueError("This reasoning level is not documented for the selected model on this runtime")
     if resume_id is not None and not _session(resume_id):
         raise ValueError("Resume requires the exact stored backend session UUID")
     if runtime == "claude":
@@ -239,7 +359,7 @@ def _plan(runtime, model, effort, fast, resume_id, proposal_only=False):
             argv.extend(["--resume", resume_id])
     else:
         argv = ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
-                "--sandbox", "--model", model]
+                "--mode", "default", "--sandbox", "--model", model]
         if resume_id:
             argv.extend(["--conversation", resume_id])
     if effort is not None:
@@ -248,7 +368,7 @@ def _plan(runtime, model, effort, fast, resume_id, proposal_only=False):
 
 
 def _local_policy_paths(home: Path):
-    """Check known endpoint management sources by presence alone; never read stored auth/policy data."""
+    """Enumerate known endpoint management sources without inspecting credentials."""
     # https://code.claude.com/docs/en/managed-settings#where-each-mechanism-stores-the-policy
     if not home.is_absolute():
         raise ValueError("Cannot verify home for text-only mode")
@@ -269,12 +389,37 @@ def _local_policy_paths(home: Path):
     return [*paths, *(system / name for name in ("managed-settings.json", "managed-settings.d", "managed-mcp.json"))]
 
 
+def _empty_remote_policy_cache(cache: Path) -> bool:
+    """Recognize a single regular, unchanged small {} cache; follow no config-dir or file symlink."""
+    try:
+        with contextlib.ExitStack() as stack:
+            base = os.open(cache.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, base)
+            fd = os.open(cache.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=base)
+            stack.callback(os.close, fd)
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or not 2 <= before.st_size <= _REMOTE_CACHE_LIMIT:
+                return False
+            data = os.read(fd, _REMOTE_CACHE_LIMIT + 1)
+            after = os.fstat(fd)
+            if (len(data) != before.st_size or len(data) != after.st_size or before.st_mtime_ns != after.st_mtime_ns
+                    or before.st_ctime_ns != after.st_ctime_ns):
+                return False
+            return _object(data) == {}
+    except OSError:
+        return False
+
+
 def _check_local_text_policy(env):
     # Managed hooks run even in safe mode. Do not try to override an organization policy.
-    for path in _local_policy_paths(Path(env.get("HOME", ""))):
+    home = Path(env.get("HOME", ""))
+    remote_cache = home / ".claude" / "remote-settings.json"
+    for path in _local_policy_paths(home):
         try:
             path.lstat()
         except FileNotFoundError:
+            continue
+        if path == remote_cache and _empty_remote_policy_cache(path):
             continue
         raise ValueError("Text-only mode unavailable with Claude managed settings on this device")
 
@@ -282,19 +427,71 @@ def _check_local_text_policy(env):
 class StreamNormalizer:
     """One invocation. Result snapshots alone are the ledger source; step usage is not added again."""
 
-    def __init__(self, runtime, cwd, resume_id=None):
+    def __init__(self, runtime, cwd, resume_id=None, model=None, effort=None):
         self.runtime = runtime
         self.cwd = Path(cwd).resolve()
+        self.requested_model, pinned = _google_variant(model) if runtime == "agy" else (model, None)
+        self.requested_effort = effort or pinned
         self.session = resume_id
         self.resumed = bool(resume_id)
         self.session_echoed = False
         self.effective_model = None
+        self.effective_effort = None
+        self.effort_source = None
+        self.effective_fast = None
+        self.fast_source = None
+        self.permission_mode = None
         self.terminal = None
         self.last_turn = 0
         self.last_usage = {}
         self.writes = {}
         self.artifacts = set()
         self.seen_assistant = set()
+
+    def _model(self, model):
+        if isinstance(model, str):
+            if self.runtime == "agy":
+                # Documented headless model IDs can encode effort. Compare the family AND the effort,
+                # not raw strings; do not turn a matching base ID into a claim about reasoning depth.
+                model, effort = _google_variant(model)
+                if effort:
+                    self.effective_effort = effort
+                    self.effort_source = "provider_model_variant"
+            self.effective_model = model[:128]
+
+    def _settings(self):
+        return _event("settings", requested_model=self.requested_model, requested_effort=self.requested_effort,
+                      requested_fast=False, effective_model=self.effective_model, effective_effort=self.effective_effort,
+                      effective_fast=self.effective_fast, effort_source=self.effort_source, fast_source=self.fast_source,
+                      permission_mode=self.permission_mode, session_id=self.session)
+
+    def _claude_guard(self, raw):
+        # Official SDK reports session Fast state and may pass the API's usage.speed through.
+        # The off flag remains mandatory even when neither observation is available.
+        state = raw.get("fast_mode_state")
+        if state not in (None, "off", "disabled"):
+            raise _RuntimeGuard("budget", "Claude CLI reported Fast enabled or unknown despite its off policy",
+                                effective_fast=True if state == "on" else None,
+                                fast_source="provider_fast_mode_state")
+        if state is not None and self.fast_source != "provider_usage_speed":
+            self.effective_fast, self.fast_source = False, "provider_fast_mode_state"
+        message = raw.get("message")
+        body = message if raw.get("type") == "assistant" and isinstance(message, dict) else raw
+        usage = body.get("usage")
+        speed = usage.get("speed") if isinstance(usage, dict) else None
+        if speed not in (None, "standard"):
+            raise _RuntimeGuard("budget", "Claude reported accelerated or unrecognized request speed; no retry attempted",
+                                effective_fast=True if speed == "fast" else None, fast_source="provider_usage_speed")
+        if speed == "standard":
+            self.effective_fast, self.fast_source = False, "provider_usage_speed"
+        if raw.get("type") == "rate_limit_event" and isinstance(raw.get("rate_limit_info"), dict):
+            info = raw["rate_limit_info"]
+            if info.get("errorCode") == "credits_required" or info.get("status") == "rejected":
+                raise _RuntimeGuard("quota", "Claude reported no subscription quota for the selected run")
+            if info.get("overageEnabled") is True:
+                raise _RuntimeGuard("budget", "Claude reported that extra usage credits are enabled; no retry attempted")
+        if raw.get("type") == "system" and raw.get("subtype") == "model_refusal_fallback":
+            raise _RuntimeGuard("unsupported", "Claude reported automatic model fallback; the requested model is locked")
 
     def _file(self, name):
         if not isinstance(name, str) or not name:
@@ -331,6 +528,9 @@ class StreamNormalizer:
         if not isinstance(body, dict):
             return []
         out = []
+        before = self._settings()
+        if not google:
+            self._claude_guard(raw)
         sid = _session((raw.get("conversation_id") or body.get("conversation_id")) if google else raw.get("session_id"))
         if sid and self.session and sid != self.session:
             raise ValueError("Backend returned a different conversation; not attached")
@@ -343,11 +543,13 @@ class StreamNormalizer:
             policy = body.get("permission_mode", body.get("permissionMode"))
             if policy in ("always-proceed", "bypassPermissions"):
                 raise ValueError("Unsafe effective provider permission mode")
-            model = body.get("model")
-            if isinstance(model, str):
-                self.effective_model = model[:128]
-            out.append(_event("settings", effective_model=self.effective_model, effective_effort=None,
-                              permission_mode=policy, session_id=self.session))
+            self.permission_mode = policy if isinstance(policy, str) else None
+            self._model(body.get("model"))
+            # 'effort' is normally absent in local print mode. Only use an explicit field, never the
+            # documented default or flag itself as the observed effective value.
+            if not google and body.get("effort") in _MAX:
+                self.effective_effort, self.effort_source = body["effort"], "provider_init"
+            out.append(self._settings())
         elif google and tag == "step_update":
             if body.get("step_type") == "agent_response" and isinstance(body.get("text_delta"), str):
                 out.append(_event("output", text=body["text_delta"]))
@@ -370,9 +572,8 @@ class StreamNormalizer:
                 if envelope in self.seen_assistant:
                     return out
                 self.seen_assistant.add(envelope)
-            model = msg.get("model")
-            if isinstance(model, str):
-                self.effective_model = model[:128]
+            if not body.get("error") and not body.get("parent_tool_use_id") and not body.get("agent_id"):
+                self._model(msg.get("model"))
             for block in msg.get("content", []) if isinstance(msg.get("content"), list) else ():
                 if not isinstance(block, dict):
                     continue
@@ -411,8 +612,11 @@ class StreamNormalizer:
                 self.terminal = _event("completed", text=output, session_id=self.session,
                                        effective_model=self.effective_model)
             else:
-                err = body.get("error", body.get("errors", body.get("subtype", "")))
+                err = body.get("api_error_status") or body.get("error", body.get("errors", body.get("subtype", "")))
                 self.terminal = _problem(_category(err), "Provider reported a non-success result")
+        after = self._settings()
+        if after != before and not any(event["kind"] == "settings" for event in out):
+            out.insert(0, after)
         return out
 
 
@@ -422,10 +626,10 @@ class _TextModeViolation(ValueError):
 
 class _TextOnlyClaude(StreamNormalizer):
     _INIT_EMPTY = ("tools", "mcp_servers", "slash_commands", "skills", "plugins")
-    _EXTENSIONS = ("terminal_slash_commands", "agents", "plugin_errors")
+    _EXTENSIONS = ("terminal_slash_commands", "agents", "plugin_errors", "mcp_server_errors", "memory_paths")
 
-    def __init__(self, cwd):
-        super().__init__("claude", cwd)
+    def __init__(self, cwd, model=None, effort=None):
+        super().__init__("claude", cwd, model=model, effort=effort)
         self.init_seen = False
         self.result_seen = False
 
@@ -451,10 +655,12 @@ class _TextOnlyClaude(StreamNormalizer):
             raise _TextModeViolation
         if tag == "system" and subtype == "init":
             if (self.init_seen or self.result_seen or not sid or raw.get("cwd") != str(self.cwd)
-                    or raw.get("permissionMode") != "dontAsk" or not isinstance(raw.get("model"), str)
-                    or any(raw.get(k) != [] for k in self._INIT_EMPTY)
-                    or any(raw.get(k, []) != [] for k in self._EXTENSIONS)):
-                raise _TextModeViolation
+                    or raw.get("permissionMode") != "dontAsk" or not isinstance(raw.get("model"), str)):
+                raise _TextModeViolation("Claude did not confirm a new text-only session and permission mode")
+            if any(raw.get(k) != [] for k in self._INIT_EMPTY) or any(
+                raw.get(k, []) != [] for k in self._EXTENSIONS
+            ):
+                raise _TextModeViolation("Claude did not confirm an empty inventory of tools and extensions")
             self.init_seen = True
         elif tag == "assistant":
             msg = raw.get("message")
@@ -482,7 +688,8 @@ class _TextOnlyClaude(StreamNormalizer):
                         or not isinstance(model_usage, dict) or set(model_usage) - {self.effective_model}):
                     raise _TextModeViolation
         elif tag == "rate_limit_event" or tag == "system" and subtype in ("api_retry", "status"):
-            return []
+            if raw.get("permissionMode") not in (None, "dontAsk") or raw.get("status") == "compacting":
+                raise _TextModeViolation("Claude changed the required text-only session configuration")
         else:
             raise _TextModeViolation
         events = super().feed(raw)
@@ -576,9 +783,19 @@ def _stream(proc, data, normalizer, model, cancel, deadline):
                         raise ValueError("Invalid provider JSON; no verified result")
                     events = normalizer.feed(obj)
                     # Check even on a frame without display events (e.g. restricted assistant text).
-                    if normalizer.effective_model and normalizer.effective_model != model:
+                    expected = normalizer.requested_model or model
+                    if normalizer.effective_model and normalizer.effective_model != expected:
                         _interrupt(proc)
-                        yield _problem("unsupported", "Backend reported a different model; check availability")
+                        yield {**_problem("unsupported", "Backend reported a different model; check availability"),
+                               "effective_model": normalizer.effective_model}
+                        return
+                    if (normalizer.effective_effort and normalizer.requested_effort
+                            and normalizer.effective_effort != normalizer.requested_effort):
+                        _interrupt(proc)
+                        yield {**_problem("unsupported", "Backend reported a different effort; no retry attempted"),
+                               "requested_effort": normalizer.requested_effort,
+                               "effective_effort": normalizer.effective_effort,
+                               "effort_source": normalizer.effort_source}
                         return
                     for ev in events:
                         yield ev
@@ -681,15 +898,19 @@ def run_external(runtime: str, prompt: str, *, cwd: Path | str, model: str, acco
         for pipe in (proc.stdin, proc.stdout, proc.stderr):
             stack.callback(pipe.close)
         stack.callback(_interrupt, proc)
+        normalizer = (_TextOnlyClaude(cwd, model, effort) if proposal_only else
+                      StreamNormalizer(runtime, cwd, resume_id, model, effort))
         mode = {"proposal_only": True} if proposal_only else {}
         yield _event("started", runtime=runtime, version=state["version"], requested_model=model,
-                     requested_effort=effort, requested_fast=False, session_id=resume_id, **mode)
+                     requested_effort=normalizer.requested_effort, requested_fast=False, session_id=resume_id, **mode)
         try:
-            normalizer = _TextOnlyClaude(cwd) if proposal_only else StreamNormalizer(runtime, cwd, resume_id)
             yield from _stream(proc, (body + "\n").encode(), normalizer, model, cancel, time.monotonic() + timeout)
-        except _TextModeViolation:
+        except _TextModeViolation as exc:
             _interrupt(proc)
-            yield _problem("permission", "Text-only mode rejected an unexpected provider event or capability")
+            yield _problem("permission", str(exc) or "Text-only mode rejected an unexpected provider event or capability")
+        except _RuntimeGuard as exc:
+            _interrupt(proc)
+            yield {**_problem(exc.code, str(exc)), **exc.observed}
         except (OSError, ValueError):
             # Never echo a raw provider frame on parse failure.
             _interrupt(proc)

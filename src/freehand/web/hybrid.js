@@ -106,7 +106,7 @@
     projects:[], project:null, selected:ROOT, board:null, drawn:null, caps:[], snap:"", epoch:0, read:0,
     after:null, formPending:false, pending:false, suppress:false, pausedRefresh:false, modalProject:null,
     folded:new Set(), positions:{}, camera:null, list:matchMedia("(max-width:660px)").matches, viewUserSet:false,
-    direct:null, directObserver:null,
+    direct:null, directObserver:null, chat:null, chatWrites:new Set(),
   };
   const known = id => ui.board?.tasks?.some(t => key(t.id) === key(id));
   function prefsKey() { return "freehand:hybrid:layout:v1:"+ui.project; }
@@ -153,6 +153,7 @@
   function connection(ok) {
     $("sync").dataset.ok = String(ok); $("sync").textContent = ok ? "已连接" : "已断开 · 显示最后一次记录";
     $("add-task").disabled = !ui.project || !ok || !ui.board;
+    $("open-chat").disabled = !ui.project || !ok || !ui.board;
   }
   function busyControls() {
     const locked = ui.pending || ui.formPending;
@@ -185,7 +186,7 @@
         if (key(preferred.id) !== ui.project) await switchProject(key(preferred.id));
         else await loadBoard();
       } else {
-        ui.project = null; ui.board = null; ui.selected=ROOT; connection(true); render();
+        closeChat(); ui.project = null; ui.board = null; ui.selected=ROOT; connection(true); render();
       }
     } catch (e) {
       if (epoch !== ui.epoch) return;
@@ -193,6 +194,7 @@
     }
   }
   async function switchProject(id) {
+    closeChat();
     ++ui.epoch; ++ui.read; ui.project = id; ui.board = null; ui.snap=""; ui.selected=ROOT;
     ui.direct=null;
     for (const k of ["search","status-filter","role-filter","time-filter"]) $(k).value="";
@@ -222,6 +224,7 @@
   async function capabilities() {
     try { const d = await api("capabilities"); ui.caps = d.runtimes || []; }
     catch { ui.caps=[]; }  // Capability lookup is advisory; no optimistic guesses about models or quotas.
+    if (chatIsCurrent(ui.chat)) updateChatModelOptions();
   }
   function filterSpec() {
     return {q:$("search").value, status:$("status-filter").value,role:$("role-filter").value,days:$("time-filter").value};
@@ -341,6 +344,7 @@
     $("clear").hidden = !(filters.q || filters.role || filters.days || filters.status);
     $("view").setAttribute("aria-pressed",String(ui.list)); $("view").textContent=ui.list?"切换到导图":"层级列表";
     $("add-task").disabled=!b || $("sync").dataset.ok!=="true";
+    $("open-chat").disabled=!b || $("sync").dataset.ok!=="true";
     if (!hasScene) {
       const offline=$("sync").dataset.ok==="false";
       const ready=$("sync").dataset.ok==="true";
@@ -537,12 +541,14 @@
       saveView(); render(); if (g.restricted) report("筛选期间自动展开匹配路径；清除筛选后应用折叠状态。");
     }));
     nav.append(bttn(t?"＋ 子任务":"＋ 添加任务",()=>showForm("task"),"",true));
-    if(!t) nav.append(bttn("让主 bot 拟计划",()=>showForm("bot"),"primary",true),
+    if(!t) nav.append(bttn("聊天",openChat),bttn("让主 bot 拟计划",()=>showForm("bot"),"primary",true),
       bttn("仅记录留言",()=>showForm("message"),"",true), bttn("用量与时间线",projectHistory),
-      bttn("项目记忆",projectMemory), bttn("新建固定角色",()=>showForm("role"),"",true));
+      bttn("项目记忆",projectMemory), bttn("项目产物",()=>artifactManifest()),
+      bttn("新建固定角色",()=>showForm("role"),"",true));
     box.append(nav);
     if (t) {
-      const plan=planFor(id), origin=id.startsWith("bot-"), worker=plan?.nodes?.find(n=>key(plan.task_ids?.[n.id])===id);
+      const plan=planFor(id), origin=id.startsWith("bot-"), chatTurn=id.startsWith("chat-");
+      const worker=plan?.nodes?.find(n=>key(plan.task_ids?.[n.id])===id);
       dataRow(box,"负责人",t.role||"未分派"); dataRow(box,"指令版本",t.revision);
       dataRow(box,"更新",labelDate(t.updated)); dataRow(box,"任务编号",id); dataRow(box,"优先级",t.priority); dataRow(box,"等待原因",t.reason||t.wait_reason);
       if (t.instruction) { box.append(el("h4","当前要求"),el("p",t.instruction,"note-body")); }
@@ -554,7 +560,10 @@
       }));
       const actions=el("div",null,"actions");
       if (plan) actions.append(bttn("查看关联计划",()=>openPlan(key(plan.id))));
-      if (origin) {
+      if (chatTurn) {
+        actions.append(bttn("查看项目聊天",openChat));
+        box.append(el("p","聊天回合只生成文字，不在导图上单独运行。","muted"));
+      } else if (origin) {
         actions.append(bttn("回到项目计划",()=>reveal(ROOT)));
         if (t.status==="quota_limited") actions.append(bttn("重试生成计划",()=>showForm("bot-retry"),"",true));
       } else if (worker) {
@@ -566,22 +575,34 @@
           bttn("指派角色",()=>showForm("assign"),"",true), bttn("新建临时角色",()=>showForm("role"),"",true));
         if(t.status==="queued") actions.append(bttn("设置依赖",()=>showForm("dependency"),"",true));
       }
-      if (!origin && (!worker||worker.mode==="manual")
+      if (!origin && !chatTurn && (!worker||worker.mode==="manual")
         && !["running","cancel_requested","verified","cancelled"].includes(t.status)) {
         actions.append(bttn("运行任务",()=>showForm("run"),"primary",true));
       }
-      if (["running","queued","waiting_resource","quota_limited","waiting_user"].includes(t.status)) {
+      if (!chatTurn && ["running","queued","waiting_resource","quota_limited","waiting_user"].includes(t.status)) {
         actions.append(bttn("暂停",wrappedAction("pause"),"",true));
       }
-      if (t.status==="paused") actions.append(bttn("继续",wrappedAction("resume"),"",true));
-      if (!["verified","cancelled","cancel_requested"].includes(t.status)) {
+      if (!chatTurn && t.status==="paused") actions.append(bttn("继续",wrappedAction("resume"),"",true));
+      if (!chatTurn && !["verified","cancelled","cancel_requested"].includes(t.status)) {
         actions.append(bttn("取消任务",()=>showForm("cancel"),"risk",true));
       }
-      if (!origin && t.status==="partial") {
+      if (!origin && !chatTurn && t.status==="partial") {
         actions.append(bttn("记录验收",()=>showForm("verify"),"",true));
       }
-      if (!origin && t.status==="verified") {
+      if (!origin && !chatTurn && t.status==="verified") {
         actions.append(bttn("提议项目记忆",()=>showForm("memory-candidate-stage"),"",true));
+      }
+      if (!origin && !chatTurn) {
+        const worktree=t.worktree||(Array.isArray(b.worktrees)
+          ? b.worktrees.find(w=>key(w.task_id)===id):b.worktrees?.[id]);
+        if (worktree) {
+          dataRow(box,"隔离目录",worktree.path); dataRow(box,"任务分支",worktree.branch);
+          dataRow(box,"基线提交",worktree.base);
+        } else if (worker?.mode!=="text") {
+          actions.append(bttn("创建隔离工作树",()=>showForm("task-worktree"),"",true));
+        }
+        actions.append(bttn("登记产物",()=>showForm("register-artifact"),"",true),
+          bttn("查看登记产物",()=>artifactManifest(id)));
       }
       box.append(el("h4","任务操作"),actions);
       const attempts=(b.attempts||[]).filter(a=>key(a.task_id)===id);
@@ -653,7 +674,8 @@
     const model=field("model","请求模型（本次任务）","input",
       {value:"claude-opus-5-5",placeholder:"留空则采用已验证配置",max:200});
     const effort=field("effort","请求思考程度","select",{options:[["","跟随运行时默认"]]});
-    field("fast","服务加速","select",{options:[["","关闭 · 仅订阅不使用额外 credits"]],disabled:true});
+    const fast=field("fast","服务加速","select",
+      {options:[["","关闭 · 仅订阅不使用额外 credits"]],disabled:true});
     const plan=planFor(key(t.id));
     const workspace=field("workspace","服务启动目录内的相对工作目录","input",{
       required:true,value:plan?.dispatch_options?.workspace||".",placeholder:"例如 . 或 apps/demo",max:1000
@@ -670,12 +692,169 @@
       effort.replaceChildren(option("","跟随运行时默认"),...allowed.filter(v=>typeof v==="string").map(v=>option(v,v)));
       effort.disabled=!allowed.length;
       if (allowed.includes(prev)) effort.value=prev;
+      fast.options[0].textContent=cap?.fast_control?.reason
+        ? "关闭 · "+cap.fast_control.reason : "关闭 · 仅订阅不使用额外 credits";
       desc.textContent=cap ? [cap.label||route.value, cap.status, cap.reason].filter(Boolean).join(" · ")
         : "该运行时的本机能力尚未验证。未验证或额度受限时应保留任务等待，不改走付费通道。";
     }
     route.addEventListener("change",()=>refreshRoute());
     model.addEventListener("input",()=>refreshRoute(true)); refreshRoute(true);
   }
+
+  function chatIsCurrent(view) {
+    return view && view===ui.chat && view.project===ui.project && $("chat-dialog").open;
+  }
+  function updateChatModelOptions() {
+    const model=$("chat-model"), old=model.value;
+    const cap=ui.caps.find(c=>c.id==="claude" && c.status==="configured");
+    const supplied=cap?.models;
+    const rows=Array.isArray(supplied) ? supplied.map(x=>typeof x==="string"?{id:x}:x)
+      : Object.entries(supplied||{}).map(([id, value])=>({...value,id}));
+    const models=rows.filter(m=>typeof m?.id==="string" && m.id);
+    model.replaceChildren(option("","已配置的默认模型"),...models.map(m=>option(m.id,m.label||m.id)));
+    if (models.some(m=>m.id===old)) model.value=old;
+    model.disabled=!models.length;
+    function efforts() {
+      const select=$("chat-effort"), previous=select.value;
+      const selected=models.find(m=>m.id===(model.value||cap?.default_model));
+      const allowed=selected?.efforts||cap?.efforts||[];
+      const options=Array.isArray(allowed)?allowed.filter(e=>typeof e==="string" && e):[];
+      select.replaceChildren(option("","默认"),...options.map(e=>option(e,e)));
+      if (options.includes(previous)) select.value=previous;
+      select.disabled=!options.length;
+    }
+    model.onchange=efforts; efforts();
+  }
+  function chatControls(view) {
+    if (!chatIsCurrent(view)) return;
+    const busy=ui.chatWrites.has(view.project);
+    $("chat-send").disabled=busy;
+    $("chat-refresh").disabled=view.reading;
+    $("chat-older").hidden=view.before==null;
+    $("chat-older").disabled=view.reading;
+    for (const b of $("chat-messages").querySelectorAll("button")) b.disabled=busy;
+    const idle=view.started && !view.messages.size ? "还没有聊天消息。" : "";
+    const status=busy ? "正在提交消息…" : view.readError||view.notice||idle;
+    if ($("chat-state").textContent!==status) $("chat-state").textContent=status;
+  }
+  function chatRow(view,row) {
+    const item=el("li",null,"chat-turn "+(row.role==="user"?"chat-user":"chat-assistant"));
+    item.dataset.cursor=String(row.cursor);
+    const head=el("div",null,"chat-meta");
+    head.append(el("strong",row.role==="user"?"你":"项目助手"),el("span",labelDate(row.created),"kind"));
+    const status={queued:"等待回复",running:"正在生成回复",partial:"回复已记录"}[row.status];
+    if (row.role==="user" && row.status) head.append(el("span",status||statusText(row.status),"tag"));
+    item.append(head,el("p",row.text,"chat-copy"));
+    if (row.reason) item.append(el("p",row.reason,"muted"));
+    if (row.role==="user" && row.status==="quota_limited" && row.task_id) {
+      item.append(bttn("有额度后重试",()=>writeChat(view,"chat-retry",{task_id:row.task_id})));
+    }
+    return item;
+  }
+  function showChatRows(view, newRows, older) {
+    const box=$("chat-scroll"), list=$("chat-messages");
+    const top=box.scrollTop, height=box.scrollHeight;
+    const pin=!view.started || view.scrollLatest || height-top-box.clientHeight<32;
+    const active=document.activeElement?.closest(".chat-turn")?.dataset.cursor;
+    for (const row of newRows) {
+      if (!["user","assistant"].includes(row.role) || typeof row.text!=="string"
+        || !Number.isSafeInteger(row.cursor)) continue;
+      if (JSON.stringify(row)===JSON.stringify(view.messages.get(row.cursor))) continue;
+      view.messages.set(row.cursor,row);
+      const node=chatRow(view,row), previous=view.elements.get(row.cursor);
+      if (previous) previous.replaceWith(node);
+      else {
+        const after=[...list.children].find(n=>Number(n.dataset.cursor)>row.cursor);
+        list.insertBefore(node,after||null);
+      }
+      view.elements.set(row.cursor,node);
+    }
+    if (older) box.scrollTop=top+box.scrollHeight-height;
+    else if (pin) box.scrollTop=box.scrollHeight;
+    if (active && !document.activeElement?.closest(".chat-turn")) {
+      view.elements.get(Number(active))?.querySelector("button")?.focus({preventScroll:true});
+    }
+    view.scrollLatest=false;
+  }
+  async function readChat(view, older=false) {
+    if (!chatIsCurrent(view) || view.reading || (older && view.before==null)) return;
+    view.reading=true; chatControls(view);
+    try {
+      const query="?project_id="+encodeURIComponent(view.project)+(older?"&before="+view.before:"");
+      const data=await api("chat"+query);
+      if (!chatIsCurrent(view)) return;
+      if (!Array.isArray(data.messages)) throw new Error("未返回本项目的聊天消息。");
+      const rows=data.messages;
+      if ((!view.started && rows.length) || older || (!view.messages.size && rows.length)) {
+        const cursor=rows[0]?.cursor;
+        view.before=data.has_more && Number.isSafeInteger(cursor) ? cursor : null;
+      }
+      showChatRows(view,rows,older);
+      if (!view.started) view.notice="";
+      view.started=true; view.readError="";
+    } catch(e) {
+      if (chatIsCurrent(view)) view.readError="暂时读不到聊天记录："+e.message;
+    } finally {
+      view.reading=false; chatControls(view);
+    }
+  }
+  async function writeChat(view, endpoint, payload) {
+    if (!chatIsCurrent(view) || ui.chatWrites.has(view.project)) return;
+    const project=view.project, composer=$("chat-text");
+    ui.chatWrites.add(project); view.notice=""; chatControls(view);
+    let result, error;
+    try { result=await api(endpoint,payload); }
+    catch(e) { error=e; }
+    finally { ui.chatWrites.delete(project); }
+    const current=ui.chat;
+    if (!chatIsCurrent(current) || current.project!==project) return;
+    if (error) {
+      current.notice=error.message+" 请刷新核对；不会自动重发。";
+    } else {
+      if (current===view && endpoint==="chat") {
+        // Edits made while waiting are the next message, not part of the in-flight turn.
+        if (composer.value.trim()===payload.text) composer.value="";
+        current.request=null; current.scrollLatest=true;
+      }
+      current.notice=result.reason || "";
+    }
+    chatControls(current);
+    if (!error) await readChat(current);
+  }
+  function openChat() {
+    if (!ui.board || ui.pending || ui.formPending || $("dialog").open || $("chat-dialog").open) return;
+    const project=ui.project;
+    if (!project) return;
+    const view={project,messages:new Map(),elements:new Map(),before:null,notice:"正在读取聊天记录…"};
+    ui.chat=view;
+    $("chat-title").textContent=ui.board.project.name+" · 聊天";
+    $("chat-messages").replaceChildren(); $("chat-text").value="";
+    $("chat-model").value=$("chat-effort").value="";
+    updateChatModelOptions();
+    $("chat-dialog").showModal(); $("chat-text").focus();
+    readChat(view);
+  }
+  function clearChat() {
+    ui.chat=null;
+    $("chat-messages").replaceChildren(); $("chat-title").textContent="";
+    $("chat-state").textContent=""; $("chat-text").value="";
+  }
+  function closeChat() {
+    clearChat();
+    if ($("chat-dialog").open) $("chat-dialog").close();
+  }
+  function submitChat(event) {
+    event.preventDefault();
+    const view=ui.chat, text=$("chat-text").value.trim();
+    if (!chatIsCurrent(view) || ui.chatWrites.has(view.project)) return;
+    if (!text) { view.notice="请输入非空消息。"; chatControls(view); return; }
+    const model=$("chat-model").value, effort=$("chat-effort").value;
+    const signature=JSON.stringify([text,model,effort]);
+    if (view.request?.signature!==signature) view.request={signature,id:crypto.randomUUID()};
+    writeChat(view,"chat",{project_id:view.project,text,request_id:view.request.id,
+      ...(model?{model}:{}),...(effort?{effort}:{})});
+  }
+
   async function projectMemory() {
     const project=ui.project, dlg=$("dialog");
     if(!project || dlg.open || ui.pending || ui.formPending)return;
@@ -737,6 +916,69 @@
     }
     await list(false);
   }
+
+  async function artifactManifest(taskId=null) {
+    const project=ui.project, dlg=$("dialog"), task=taskId && ui.drawn?.taskBy.get(taskId);
+    if (!project || dlg.open || $("chat-dialog").open || ui.pending || ui.formPending) return;
+    const query="?project_id="+encodeURIComponent(project);
+    $("dialog-title").textContent=task ? "任务产物 · "+task.title : "项目产物清单";
+    $("dialog-help").textContent="清单只显示已登记的文件与指纹。选择预览才读取文本，不会调用模型。";
+    $("form-error").hidden=true; $("submit").hidden=true; $("reject-plan").hidden=true;
+    const pane=el("div",null,"artifact-pane");
+    $("fields").replaceChildren(pane); dlg.showModal();
+    const alive=node=>dlg.open && node.isConnected && ui.project===project;
+
+    async function list() {
+      const host=el("div","正在读取产物清单…"); pane.replaceChildren(host);
+      try {
+        const data=await api("artifacts"+query);
+        if (!alive(host)) return;
+        if (!Array.isArray(data.artifacts)) throw new Error("未收到已登记的项目文件。");
+        const rows=data.artifacts.filter(a=>a?.id && (!taskId || key(a.task_id)===taskId));
+        host.textContent=rows.length?"":"没有已登记产物。";
+        for (const file of rows) {
+          const item=el("article",null,"artifact-entry");
+          item.append(el("strong",file.path||file.id));
+          dataRow(item,"任务",ui.drawn?.taskBy.get(key(file.task_id))?.title||file.task_id);
+          dataRow(item,"大小",Number.isSafeInteger(file.size)?file.size+" B":null);
+          dataRow(item,"指纹",file.version);
+          item.append(bttn("预览文本",()=>preview(file)));
+          host.append(item);
+        }
+      } catch(e) { if (alive(host)) host.textContent="无法读取产物清单："+e.message; }
+    }
+
+    function preview(file) {
+      const host=el("div"), label=el("h3",file.path||file.id), body=el("pre",null,"artifact-text");
+      const status=el("p",null,"muted"), more=bttn("下一段",()=>readPage());
+      status.setAttribute("role","status");
+      const back=bttn("返回产物清单",list), nav=el("div",null,"actions"); nav.append(back,more);
+      host.append(label); dataRow(host,"指纹",file.version); host.append(body,status,nav); pane.replaceChildren(host);
+      let offset=0;
+      async function readPage() {
+        more.disabled=true; status.textContent="正在核对版本并读取…";
+        try {
+          const result=await api("artifacts"+query+"&artifact_id="+encodeURIComponent(file.id)
+            +"&excerpt=1&offset="+offset);
+          if (!alive(host)) return;
+          const {artifact,page}=result;
+          if (key(artifact?.id)!==key(file.id) || artifact?.version!==file.version
+            || typeof page?.text!=="string") throw new Error("文件版本或预览不匹配，请重新读取清单。");
+          body.textContent=page.text; status.textContent="从字节 "+offset+" 开始 · "+(page.has_more?"还有下一段":"已到末尾");
+          more.hidden=!page.has_more;
+          if (page.has_more) {
+            if (!Number.isSafeInteger(page.next_offset) || page.next_offset<=offset) {
+              throw new Error("下一段位置未返回。");
+            }
+            offset=page.next_offset; more.disabled=false;
+          }
+        } catch(e) { if(alive(host)) status.textContent="无法确认预览："+e.message; }
+      }
+      readPage();
+    }
+    await list();
+  }
+
   async function projectHistory() {
     const project=ui.project, dlg=$("dialog");
     if(!project || ui.pending || dlg.open)return;
@@ -795,6 +1037,10 @@
     descriptions["bot-retry"]=["重试规划", "只重新获取原请求的计划，不运行任务。", "确认重试"];
     descriptions["memory-candidate-stage"]=["提议项目记忆", "只暂存候选；需人工核对后才能发布。请勿录入密钥。", "保存候选"];
     descriptions.message=["项目留言","写入项目时间线，不向运行时发送任务或启动模型。","保存留言"];
+    descriptions["task-worktree"]=["创建任务的隔离工作树",
+      "从指定提交创建独立 Git 工作树，不切换原工作区的分支，不调用模型。", "确认创建"];
+    descriptions["register-artifact"]=["登记任务产物",
+      "登记所选文件的内容指纹，不上传、不修改原文件。请勿选取密钥或账户文件。", "确认登记"];
     const [title,help,accept]=descriptions[type];
     $("fields").replaceChildren(); $("form-error").hidden=true; $("dialog-title").textContent=title;
     $("dialog-help").textContent=help; $("submit").textContent=accept; $("submit").className=type==="cancel"?"risk":"primary";
@@ -835,15 +1081,34 @@
       }
     }
     else if(type==="revise") field("instruction","新要求","textarea",{required:true,max:16000});
-    else if(type==="verify") field("evidence","验收证据","textarea",{required:true,max:8000});
+    else if(type==="verify") {
+      field("evidence","验收证据","textarea",{required:true,max:8000});
+      field("memory_body","可复用的记忆（可选，须开启本机维护设置）","textarea",{max:4000});
+      field("memory_category","记忆类别","select",{options:Object.entries(memoryCategory),value:"evidence"});
+    }
     else if(type==="memory-candidate-stage") {
       field("category","类别","select",{options:Object.entries(memoryCategory),value:"evidence"});
       field("text","已核查的内容与适用范围","textarea",{required:true,max:16000});
+    }
+    else if(type==="task-worktree"||type==="register-artifact") {
+      field("workspace","相对工作目录","input",{required:true,value:".",max:1000});
+      if(type==="task-worktree") {
+        const base=field("base","基线完整提交号","input",{required:true,max:64});
+        base.pattern="[a-fA-F0-9]{40}|[a-fA-F0-9]{64}"; base.spellcheck=false;
+      } else field("path","该工作目录内的单个文件路径","input",{required:true,max:1000});
     }
     else if(type==="run") runForm(t);
     ui.after={type,task,project:ui.project,revision:t?.revision,version:t?.version,
       requestId:crypto.randomUUID(),priorPlanId};
     $("dialog").showModal(); ($("fields").querySelector("input,textarea,select")||$("dismiss")).focus();
+    if(type==="run") {
+      const opened=ui.after;
+      api("artifacts?project_id="+encodeURIComponent(opened.project)).then(r=>{
+        if (ui.after!==opened || ui.formPending || !$("dialog").open || ui.project!==opened.project) return;
+        const choices=(r.artifacts||[]).slice(0,50).map(a=>[key(a.id),a.path+" · "+String(a.version).slice(0,14)]);
+        if(choices.length) field("artifact_id","附带已登记的证据（可选）","select",{options:[["","不发送"],...choices]});
+      }).catch(()=>{}); // The task may still run without an attachment.
+    }
   }
   async function submitForm(e, decision = "approved") {
     e.preventDefault();
@@ -871,21 +1136,37 @@
         kind:task?"temporary":"fixed",task_id:task||null});
       if(type==="priority") res=await api("priority",{task_id:task,priority:Number(values.priority),version});
       if(type==="assign") res=await api("assign-role",{task_id:task,role_id:values.role_id||null,version});
-      if(type==="run") res=await api("run",{...values,task_id:task,request_id:requestId});
+      if(type==="run") {
+        const {artifact_id,...run}=values;
+        res=await api("run",{...run,artifact_ids:artifact_id?[artifact_id]:[],task_id:task,request_id:requestId});
+      }
+      if(type==="task-worktree"||type==="register-artifact") res=await api(type,{...values,task_id:task});
       if(type==="revise"||type==="dependency") res=await api(type,{...values,task_id:task});
-      if(type==="verify") res=await api(type,{...values,task_id:task,revision});
+      if(type==="verify") {
+        const {evidence,memory_body,memory_category}=values;
+        res=await api(type,{evidence,task_id:task,revision,...(memory_body ?
+          {memory_candidates:[{kind:"create",category:memory_category,source:"人工验收 "+task,body:memory_body}]}:{})});
+      }
       if(type==="cancel") res=await api("control",{task_id:task,action:"cancel"});
       $("dialog").close(); ui.after=null;
       let notice="已保存。";
       if(type==="run") notice=res?.reason||"已提交执行请求，请以任务状态和证据为准。";
       if(type==="bot"||type==="bot-retry") notice=res?.reason||"已提交规划请求，草案会显示在项目根节点。";
       if(type==="cancel") notice="已提交取消请求。";
+      if(type==="verify" && values.memory_body) {
+        const review=res?.maintenance;
+        notice=review?.writes ? "任务已验收，已保存有版本的项目记忆。"
+          : "任务已验收；此次未写入记忆。"+(review?.reason ? " "+review.reason : "");
+      }
       if(type==="plan-review") notice=decision==="rejected"?"计划已驳回，未分派任何任务。"
         : dispatchNote(res,"计划已批准");
       if(type==="plan-dispatch") notice=dispatchNote(res,"已检查可调度任务");
       if(type==="memory-candidate-stage") notice="已暂存，请在项目记忆中核查并决定是否发布。";
       if(type==="memory-candidate-apply") notice=decision==="rejected"?"已停止审阅此候选。"
         : res?.note?"已发布到当前项目的 Obsidian 目录。":"已保存审阅结果，请查看项目记忆。";
+      if(type==="task-worktree") notice=res?.worktree?.path ? "隔离工作树已创建："+res.worktree.path
+        : "已提交创建，请在任务详情核对工作树。";
+      if(type==="register-artifact") notice="文件指纹已登记。可在产物清单中核对。";
       report(notice);
       if(type==="project") await loadProjects(key(res?.project?.id??res?.id) || undefined);
       else {
@@ -915,6 +1196,13 @@
     render();
   }
   $("form").addEventListener("submit",submitForm);
+  $("open-chat").onclick=openChat;
+  $("close-chat").onclick=closeChat;
+  $("chat-dialog").addEventListener("close",()=>{if (!$("chat-dialog").open) clearChat();});
+  $("chat-form").addEventListener("submit",submitChat);
+  $("chat-refresh").onclick=()=>readChat(ui.chat);
+  $("chat-older").onclick=()=>readChat(ui.chat,true);
+  $("chat-plan").onclick=()=>{closeChat(); showForm("bot");};
   $("reject-plan").onclick=e=>{
     if(["plan-review","memory-candidate-apply"].includes(ui.after?.type))submitForm(e,"rejected");
   };
@@ -982,6 +1270,10 @@
     {passive:false});
   new ResizeObserver(()=>viewbox()).observe($("map-wrap"));
   matchMedia("(max-width:660px)").addEventListener("change",e=>{if(!ui.viewUserSet){ui.list=e.matches;render();}});
-  setInterval(()=>{if(!document.hidden && !$("dialog").open && !ui.pending && !ui.formPending && !gesture)loadBoard();},9000);
+  setInterval(()=>{
+    if(!document.hidden && !$("dialog").open && !$("chat-dialog").open
+      && !ui.pending && !ui.formPending && !gesture) loadBoard();
+  },9000);
+  setInterval(()=>{ if(!document.hidden && chatIsCurrent(ui.chat))readChat(ui.chat); },2500);
   Promise.all([loadProjects(),capabilities()]);
 })();

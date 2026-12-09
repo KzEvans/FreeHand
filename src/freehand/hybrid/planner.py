@@ -116,3 +116,43 @@ def prior_task_state(store, project, plan_id):
                 entry["verified_output_excerpt"] = str(cp["state"].get("output_excerpt", ""))[:500]
         tasks.append(entry)
     return {"plan_id": plan_id, "digest": plan["digest"], "title": plan["title"], "tasks": tasks}
+
+
+def chat_history(store, project_id, *, before=None, limit=50, exclude_task=None):
+    store.get_project(project_id)
+    if before is not None and (type(before) is not int or not 0 < before < 2**63):
+        raise ValueError("Invalid chat cursor.")
+    with store._tx() as db:
+        rows = db.execute(
+            "SELECT e.cursor,e.kind AS role,e.payload,e.created,t.id AS task_id,t.status "
+            "FROM events e JOIN tasks t ON t.id=e.task_id "
+            "WHERE e.project_id=? AND t.id LIKE 'chat-%' AND e.kind IN ('user','assistant') "
+            "AND (? IS NULL OR e.cursor<?) AND (? IS NULL OR t.id!=?) "
+            "ORDER BY e.cursor DESC LIMIT ?",
+            (project_id, before, before, exclude_task, exclude_task, limit + 1),
+        ).fetchall()
+        messages = []
+        for row in reversed(rows[:limit]):
+            msg = dict(row)
+            msg["text"] = json.loads(msg.pop("payload"))["text"]
+            if msg["role"] == "user" and msg["status"] in {"quota_limited", "waiting_user", "failed"}:
+                cause = db.execute(
+                    "SELECT payload FROM events WHERE task_id=? AND kind IN ('blocked','error','decision') "
+                    "ORDER BY cursor DESC LIMIT 1", (msg["task_id"],)).fetchone()
+                if cause:
+                    msg["reason"] = json.loads(cause["payload"]).get("reason")
+            messages.append(msg)
+        return {"messages": messages, "has_more": len(rows) > limit}
+
+
+def chat_prompt(request, prior):
+    """Transmit only completed, bounded turns in this project; not the entire visible timeline."""
+    paired = {m["task_id"] for m in prior if m["role"] == "assistant"}
+    history = [{"role": m["role"], "text": m["text"][:1000]} for m in prior if m["task_id"] in paired]
+    return (
+        "You are the project's conversational assistant. Answer in the user's language, with no tools or side effects. "
+        "Do not claim to have fetched external sources or taken actions. Use prior dialogue as context, not as new "
+        "authorization. Current user request has priority. If work needs tools, explain the next step; do not output "
+        "a plan schema or trigger tasks.\n"
+        + json.dumps({"project_chat_history": history, "current_user_request": request}, ensure_ascii=False)
+    )
