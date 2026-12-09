@@ -68,32 +68,47 @@ def test_bot_and_tasks_share_the_original_shell_without_recreating_chat(tmp_path
         def inside(node):
             return f"{doc}.getElementById('{node}')"
 
-        page.wait_for(inside("bot-add-project") + ".checkVisibility()")
+        page.wait_for(inside("chat-dialog") + ".open")
         assert page.eval(inside("task-pane") + ".hidden")
-        assert page.eval("document.getElementById('open-project-bot').getAttribute('aria-current')") == "page"
+        assert page.eval(inside("project-mast") + ".hidden")
+        assert page.eval(inside("chat-title") + ".textContent") == "主 Bot"
+        assert page.eval(inside("chat-text") + ".checkVisibility()")
+        assert [node["id"] for node in page.eval(
+            "[...document.querySelectorAll('.primary-nav:first-of-type button')].map(b=>({id:b.id}))"
+        )] == ["open-project-bot", "show-conversations", "open-project-workbench",
+               "open-project-library", "open-project-members"]
+        assert hub.hybrid.get("projects", {})["projects"] == []
+        page.eval(inside("chat-text") + ".value='Main Bot draft'")
         project = hub.hybrid.post("projects", {"name": "Fixture project"})["project"]["id"]
         hub.hybrid.post("tasks", {"title": "Fixture research task", "project_id": project})
+        hub.hybrid.post("roles", {"name": "Fixture reviewer", "project_id": project})
         page.eval(inside("refresh") + ".click()")
-        page.wait_for(inside("chat-dialog") + ".open")
-        assert not page.eval(inside("chat-dialog") + ".matches(':modal')")
-        assert page.eval(inside("chat-title") + ".textContent") == "Fixture project · 聊天"
-        assert page.eval(inside("chat-text") + ".checkVisibility()")
-        page.eval(inside("chat-text") + ".value='Project draft'")
+        page.wait_for(inside("project") + ".value===" + json.dumps(project))
         page.eval(inside("chat-plan") + ".click()")
-        assert page.eval(inside("dialog") + ".matches(':modal')")
+        assert page.eval(inside("plan-destination") + ".matches(':modal')")
+        assert page.eval(inside("plan-project") + ".value") == ""
+        page.eval(inside("plan-project") + ".value=" + json.dumps(project))
+        page.eval(inside("plan-destination-form") + ".requestSubmit()")
+        page.wait_for(inside("dialog") + ".matches(':modal')")
         page.eval(inside("dismiss") + ".click()")
         page.eval(inside("bot-show-tasks") + ".click()")
-        page.wait_for(inside("task-pane") + ".checkVisibility()")
+        page.wait_for(inside("index-rows") + ".textContent.includes('Fixture research task')")
         assert page.eval(inside("bot-pane") + ".hidden")
         assert page.eval("document.getElementById('open-project-workbench').getAttribute('aria-current')") == "page"
+        page.eval(doc + ".querySelector('.index-entry button').click()")
+        page.wait_for(inside("task-pane") + ".checkVisibility()")
         page.eval(inside("view") + ".click()")
         assert "Fixture research task" in page.eval(inside("tree") + ".textContent")
         page.eval(inside("add-task") + ".click()")
         assert page.eval(inside("dialog") + ".matches(':modal')")
         page.eval(inside("dismiss") + ".click()")
+        click(page, "#open-project-library")
+        page.wait_for(inside("index-rows") + ".textContent.includes('还没有已登记的资料')")
+        click(page, "#open-project-members")
+        page.wait_for(inside("index-rows") + ".textContent.includes('Fixture reviewer')")
         click(page, "#open-project-bot")
-        assert page.eval(inside("chat-text") + ".value") == "Project draft"
-        assert page.eval(inside("project") + ".value") == project
+        assert page.eval(inside("chat-text") + ".value") == "Main Bot draft"
+        assert hub.hybrid.get("main-chat", {})["messages"] == []
         assert hub.hybrid.get("chat", {"project_id": project})["messages"] == []
         assert hub.hybrid.get("board", {"project_id": project})["plans"] == []
         page.eval("document.documentElement.dataset.theme = 'light'")

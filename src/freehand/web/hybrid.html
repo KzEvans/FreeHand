@@ -19,7 +19,7 @@
   <div class="top-end"><span id="sync" role="status">正在连接</span><button type="button" id="refresh">刷新</button></div>
 </header>
 <main>
-  <section class="mast">
+  <section class="mast" id="project-mast">
     <div><p class="kicker">PROJECT WORKSPACE</p><h1 id="project-title" tabindex="-1">项目工作台</h1>
       <p id="subtitle">以项目为起点，查看任务、执行记录和交付证据。</p></div>
     <div class="project-picker"><label for="project">当前项目</label>
@@ -29,14 +29,17 @@
   <div class="notice" id="notice" role="status" hidden><span id="notice-text"></span>
     <button type="button" aria-label="关闭提示" id="notice-close">×</button></div>
   <section id="bot-pane" aria-label="项目 Bot" hidden>
-    <section id="bot-empty" class="empty">
-      <h2>项目 Bot</h2><p id="bot-empty-copy" role="status">正在加载项目…</p>
-      <button id="bot-add-project" class="primary" type="button" hidden>新建项目</button>
-    </section>
+    <section id="bot-empty" class="empty"><h2>主 Bot</h2><p role="status">正在加载会话…</p></section>
+  </section>
+  <section class="panel" id="global-index" hidden aria-labelledby="index-title">
+    <div class="panel-head"><div><h2 id="index-title"></h2><p class="muted" id="index-help"></p></div>
+      <button id="index-new-project" class="primary" type="button" hidden>新建项目</button></div>
+    <div id="index-rows" class="index-rows" aria-live="polite"></div>
   </section>
   <section class="panel" id="task-pane" aria-label="任务工作区">
     <div class="panel-head"><div><p class="kicker">工作区 / 01</p><h2>任务导图</h2></div>
       <div class="panel-actions"><button id="open-chat" type="button" disabled>项目聊天</button>
+        <button id="back-overview" hidden type="button">所有项目</button>
         <button id="view" type="button" aria-pressed="false">层级列表</button>
         <button class="primary" type="button" id="add-task" disabled>＋ 新建任务</button></div>
     </div>
@@ -106,6 +109,15 @@
       <button type="button" id="chat-refresh">刷新消息</button>
       <button type="submit" id="chat-send" class="primary">发送聊天</button>
     </div>
+  </form>
+</dialog>
+<dialog id="plan-destination" aria-labelledby="plan-destination-title">
+  <form id="plan-destination-form">
+    <h2 id="plan-destination-title">计划归到哪个项目？</h2>
+    <p class="muted">选择后才会打开计划表单；聊天不会切换或自动发给项目。</p>
+    <label>项目<select id="plan-project" required></select></label>
+    <div class="dialog-actions"><button id="cancel-plan-destination" type="button">取消</button>
+      <button class="primary" type="submit">继续拟计划</button></div>
   </form>
 </dialog>
 <noscript>此工作台需要启用 JavaScript。</noscript>

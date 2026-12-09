@@ -91,7 +91,13 @@
 
   const embedded = window.parent !== window && new URLSearchParams(location.search).get("embedded") === "1";
   if (embedded) document.documentElement.dataset.embedded = "true";
-  let shellPane = null;
+  let shellPane = null, taskDetail = false, indexRead = 0;
+  const mainThread = "@main";
+  const indexModes = {
+    tasks:["task-overview","任务全景","跨项目查看最近更新的任务；点任务进入所在项目。","还没有任务。"],
+    library:["library-index","资料库","只显示已登记的产物，不扫描其他本地文件。","还没有已登记的资料。"],
+    members:["member-index","成员","主 Bot 负责与你对接。下方显示按项目登记、仍可指派的角色。","还没有项目成员。"],
+  };
   const botVisible = () => shellPane === "bot";
   const paneVisible = () => !document.hidden && !(embedded && window.frameElement?.closest("[hidden]"));
 
@@ -168,29 +174,85 @@
   }
   function renderBot() {
     if (!embedded) return;
-    const inline = botVisible(), ready = Boolean(ui.board);
+    const inline = botVisible(), index = !inline && (shellPane !== "tasks" || !taskDetail);
     $("bot-pane").hidden = !inline;
-    $("task-pane").hidden = inline;
-    $("bot-empty").hidden = ready;
-    $("bot-add-project").hidden = $("sync").dataset.ok !== "true" || Boolean(ui.project);
-    $("bot-empty-copy").textContent = $("sync").dataset.ok === "false" ? "本机服务未连接，可刷新重试。" :
-      $("bot-add-project").hidden ? "正在加载项目…" : "先创建项目，Bot 会在该项目中保留对话与计划。";
-    const chat = $("chat-dialog");
-    chat.hidden = !inline;
-    if (inline && ready && !chat.open && !$("dialog").open) openChat();
+    $("global-index").hidden = !index;
+    $("task-pane").hidden = inline || index;
+    $("project-mast").hidden = inline || index;
+    $("bot-empty").hidden = $("chat-dialog").open;
+    $("chat-dialog").hidden = !inline;
+    if (inline && !$("chat-dialog").open && !$("dialog").open) openChat();
+    $("bot-empty").hidden = $("chat-dialog").open;
+  }
+  async function openTaskDetail(id, task=null) {
+    if (!id) return;
+    taskDetail=true;
+    $("project").value=id;
+    renderBot();
+    if (ui.project !== id) await switchProject(id);
+    if (task && ui.project===id && known(task)) reveal(task);
+    viewbox();
+  }
+  async function updateIndex(mode, quiet=false) {
+    if (!mode || mode==="bot" || (mode==="tasks" && taskDetail)) return;
+    const ticket=++indexRead;
+    const [endpoint,title,help,empty]=indexModes[mode];
+    $("index-title").textContent=title;
+    $("index-help").textContent=help;
+    $("index-new-project").hidden=mode!=="tasks";
+    const rows=$("index-rows");
+    if (!quiet) rows.replaceChildren(el("p","正在读取…","muted"));
+    try {
+      const {items,has_more}=await api(endpoint);
+      if (ticket!==indexRead || shellPane!==mode || (mode==="tasks" && taskDetail)) return;
+      const signature=JSON.stringify([mode,items,has_more,mode==="tasks"?ui.projects:[]]);
+      if (quiet && (rows.dataset.signature===signature || rows.contains(document.activeElement))) return;
+      rows.dataset.signature=signature;
+      rows.replaceChildren();
+      if (mode==="members") {
+        const root=el("article",null,"index-entry");
+        root.append(el("strong","主 Bot"),el("span","全局对接 · 跨项目会话","muted"));
+        rows.append(root);
+      }
+      if (mode==="tasks" && ui.projects.length) {
+        const projects=el("div",null,"index-projects");
+        for (const p of ui.projects) projects.append(bttn(p.name,()=>openTaskDetail(p.id)));
+        rows.append(projects);
+      }
+      if (!items.length) rows.append(el("p",empty,"muted"));
+      for (const item of items) {
+        const row=el("article",null,"index-entry");
+        if (mode==="tasks") row.append(bttn(item.title,()=>openTaskDetail(item.project_id,item.id)),
+          el("span",[item.project_name,statusText(item.status),item.role].filter(Boolean).join(" · "),"muted"));
+        else if (mode==="library") row.append(
+          bttn(item.path||item.id, async ()=>{
+            if (ui.project!==item.project_id) await switchProject(item.project_id);
+            if (shellPane===mode && ui.project===item.project_id) artifactManifest(item.task_id,item.id);
+          }),
+          el("span",[item.project_name,item.version?.slice(0,16)].filter(Boolean).join(" · "),"muted"));
+        else row.append(el("strong",item.name),
+          el("span",[item.project_name,item.kind==="temporary"?"临时角色":"固定角色",item.preferred_model].filter(Boolean).join(" · "),"muted"));
+        rows.append(row);
+      }
+      if (has_more) rows.append(el("p","已显示最近 200 条；可进入项目查看更多。","muted"));
+    } catch(e) {
+      if (!quiet && ticket===indexRead && shellPane===mode) rows.replaceChildren(el("p",e.message,"muted"));
+    }
   }
   function selectShellPane() {
     const mode = window.frameElement?.dataset.pane;
-    if (mode !== "bot" && mode !== "tasks") return;
+    if (mode !== "bot" && !Object.hasOwn(indexModes,mode)) return;
     const changed = mode !== shellPane;
     shellPane = mode;
     document.documentElement.dataset.pane = mode;
     if (changed && $("dialog").open && !ui.formPending) $("dialog").close();
+    if (changed && $("plan-destination").open) $("plan-destination").close();
     renderBot();
-    if (mode === "tasks") {
+    if (mode==="tasks" && taskDetail) {
       viewbox();
       if (ui.direct && !ui.direct.sent) render();
-    } else if (changed && chatIsCurrent(ui.chat)) readChat(ui.chat);
+    } else if (mode!=="bot") updateIndex(mode);
+    else if (changed && chatIsCurrent(ui.chat)) readChat(ui.chat);
   }
   function busyControls() {
     const locked = ui.pending || ui.formPending;
@@ -223,15 +285,17 @@
         if (key(preferred.id) !== ui.project) await switchProject(key(preferred.id));
         else await loadBoard();
       } else {
-        closeChat(); ui.project = null; ui.board = null; ui.selected=ROOT; connection(true); render();
+        if (!embedded) closeChat();
+        ui.project = null; ui.board = null; ui.selected=ROOT; connection(true); render();
       }
     } catch (e) {
       if (epoch !== ui.epoch) return;
       connection(false); report(e.message,true); render();
     }
+    if (embedded) updateIndex(shellPane);
   }
   async function switchProject(id) {
-    closeChat();
+    if (!embedded) closeChat();
     ++ui.epoch; ++ui.read; ui.project = id; ui.board = null; ui.snap=""; ui.selected=ROOT;
     ui.direct=null;
     for (const k of ["search","status-filter","role-filter","time-filter"]) $(k).value="";
@@ -782,7 +846,7 @@
   }
 
   function chatIsCurrent(view) {
-    return view && view===ui.chat && view.project===ui.project && $("chat-dialog").open;
+    return view && view===ui.chat && (view.project===mainThread || view.project===ui.project) && $("chat-dialog").open;
   }
   function textRouting(route, model, effort, reset = false) {
     const caps=new Map(ui.caps.filter(c=>c?.text_only===true).map(c=>[c.id,c]));
@@ -887,8 +951,11 @@
     if (!chatIsCurrent(view) || view.reading || (older && view.before==null)) return;
     view.reading=true; chatControls(view);
     try {
-      const query="?project_id="+encodeURIComponent(view.project)+(older?"&before="+view.before:"");
-      const data=await api("chat"+query);
+      const q=new URLSearchParams();
+      const global=view.project===mainThread;
+      if (!global) q.set("project_id",view.project);
+      if (older) q.set("before",view.before);
+      const data=await api((global?"main-chat":"chat")+(q.size?"?"+q:""));
       if (!chatIsCurrent(view)) return;
       if (!Array.isArray(data.messages)) throw new Error("未返回本项目的聊天消息。");
       const rows=data.messages;
@@ -910,7 +977,7 @@
     const project=view.project, composer=$("chat-text");
     ui.chatWrites.add(project); view.notice=""; chatControls(view);
     let result, error;
-    try { result=await api(endpoint,payload); }
+    try { result=await api((project===mainThread?"main-":"")+endpoint,payload); }
     catch(e) { error=e; }
     finally { ui.chatWrites.delete(project); }
     const current=ui.chat;
@@ -929,12 +996,12 @@
     if (!error) await readChat(current);
   }
   function openChat() {
-    if (!ui.board || ui.pending || ui.formPending || $("dialog").open || $("chat-dialog").open) return;
-    const project=ui.project;
+    if ((!embedded && !ui.board) || ui.pending || ui.formPending || $("dialog").open || $("chat-dialog").open) return;
+    const project=embedded?mainThread:ui.project;
     if (!project) return;
     const view={project,messages:new Map(),elements:new Map(),before:null,notice:"正在读取聊天记录…"};
     ui.chat=view;
-    $("chat-title").textContent=ui.board.project.name+" · 聊天";
+    $("chat-title").textContent=embedded?"主 Bot":ui.board.project.name+" · 聊天";
     $("chat-messages").replaceChildren(); $("chat-text").value="";
     updateChatModelOptions(true);
     if (embedded) $("chat-dialog").show();
@@ -959,7 +1026,7 @@
       effort:$("chat-effort").value});
     const signature=JSON.stringify([text,routing]);
     if (view.request?.signature!==signature) view.request={signature,id:crypto.randomUUID()};
-    writeChat(view,"chat",{project_id:view.project,text,request_id:view.request.id,...routing});
+    writeChat(view,"chat",{...(view.project===mainThread?{}:{project_id:view.project}),text,request_id:view.request.id,...routing});
   }
 
   async function projectMemory() {
@@ -1024,7 +1091,7 @@
     await list(false);
   }
 
-  async function artifactManifest(taskId=null) {
+  async function artifactManifest(taskId=null, selectedId=null) {
     const project=ui.project, dlg=$("dialog"), task=taskId && ui.drawn?.taskBy.get(taskId);
     if (!project || dlg.open || (!embedded && $("chat-dialog").open) || ui.pending || ui.formPending) return;
     const query="?project_id="+encodeURIComponent(project);
@@ -1041,7 +1108,7 @@
         const data=await api("artifacts"+query);
         if (!alive(host)) return;
         if (!Array.isArray(data.artifacts)) throw new Error("未收到已登记的项目文件。");
-        const rows=data.artifacts.filter(a=>a?.id && (!taskId || key(a.task_id)===taskId));
+        const rows=data.artifacts.filter(a=>a?.id && (!taskId || key(a.task_id)===taskId) && (!selectedId || a.id===selectedId));
         host.textContent=rows.length?"":"没有已登记产物。";
         for (const file of rows) {
           const item=el("article",null,"artifact-entry");
@@ -1345,6 +1412,10 @@
           ui.selected=ROOT;
           const origin=key(res?.task?.id);
           ui.direct=values.direct==="on" && origin ? {project,task:origin,sent:false,scrolled:false} : null;
+          if (embedded && botVisible()) {
+            taskDetail=true;
+            window.frameElement?.dispatchEvent(new Event("freehand-show-tasks"));
+          }
         }
         if(type==="bot-retry"||type==="plan-workflow") ui.selected=ROOT;
         await loadBoard();
@@ -1373,9 +1444,34 @@
   $("chat-form").addEventListener("submit",submitChat);
   $("chat-refresh").onclick=()=>readChat(ui.chat);
   $("chat-older").onclick=()=>readChat(ui.chat,true);
-  $("chat-plan").onclick=()=>{if (!embedded) closeChat(); showForm("bot");};
-  $("bot-add-project").onclick=()=>showForm("project");
+  $("chat-plan").onclick=()=>{
+    if (!embedded) { closeChat(); showForm("bot"); return; }
+    if (!ui.projects.length) {
+      report("先创建一个项目作为计划归属。聊天记录保持不变。");
+      showForm("project");
+      return;
+    }
+    $("plan-project").replaceChildren(option("","请选择项目"),...ui.projects.map(p=>option(p.id,p.name)));
+    $("plan-destination").showModal();
+  };
+  $("cancel-plan-destination").onclick=()=>$("plan-destination").close();
+  $("plan-destination-form").onsubmit=async event=>{
+    event.preventDefault();
+    const id=$("plan-project").value;
+    if (!ui.projects.some(p=>p.id===id)) return;
+    $("plan-destination").close();
+    $("project").value=id;
+    if (ui.project!==id) await switchProject(id);
+    if (botVisible() && ui.project===id && ui.board) {
+      await showForm("bot");
+      if (ui.after?.type==="bot" && ui.after.project===id) $("f-text").value=$("chat-text").value.trim();
+    }
+  };
+  $("index-new-project").onclick=()=>showForm("project");
+  $("back-overview").onclick=()=>{taskDetail=false; renderBot(); updateIndex("tasks");};
   if (embedded) {
+    $("chat-help").textContent="这是你和主 Bot 的固定对话，不属于任何项目。拟定计划时再选择项目。";
+    $("back-overview").hidden=false;
     $("open-chat").hidden=true;
     $("close-chat").hidden=true;
     $("bot-show-tasks").hidden=false;
@@ -1454,8 +1550,11 @@
   new ResizeObserver(()=>viewbox()).observe($("map-wrap"));
   matchMedia("(max-width:660px)").addEventListener("change",e=>{if(!ui.viewUserSet){ui.list=e.matches;render();}});
   setInterval(()=>{
-    if(paneVisible() && !$("dialog").open && (embedded || !$("chat-dialog").open)
-      && !ui.pending && !ui.formPending && !gesture) loadBoard();
+    if (paneVisible() && !$("dialog").open && (embedded || !$("chat-dialog").open)
+      && !ui.pending && !ui.formPending && !gesture) {
+      if (embedded && shellPane!=="bot" && (shellPane!=="tasks" || !taskDetail)) updateIndex(shellPane, true);
+      else loadBoard();
+    }
   },9000);
   setInterval(()=>{ if(paneVisible() && (!embedded || botVisible()) && chatIsCurrent(ui.chat))readChat(ui.chat); },2500);
   Promise.all([loadProjects(),capabilities()]);

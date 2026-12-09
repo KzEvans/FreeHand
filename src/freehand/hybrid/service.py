@@ -31,6 +31,8 @@ RUNTIMES = {
 }
 IDENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,179}")
 REQUEST_ID = re.compile(r"[0-9a-fA-F-]{16,64}")
+MAIN_BOT_THREAD = "freehand-main-bot-thread"
+MAIN_BOT_NAME = "主 Bot"
 
 
 def field(data, key, default=None, size=16000):
@@ -124,6 +126,8 @@ class Service:
         with Store(database) as store:
             init_bot_requests(store)
             init_local_projects(store)
+            # The main chat's internal ledger is not a user project or a task destination.
+            store.create_project(MAIN_BOT_NAME, project_id=MAIN_BOT_THREAD)
 
     def busy(self) -> bool:
         with self.lock:
@@ -161,6 +165,8 @@ class Service:
         return target
 
     def get(self, name: str, query: dict):
+        if query.get("project_id") == MAIN_BOT_THREAD:
+            raise ValueError("Use the main Bot conversation endpoint.")
         if name == "capabilities":
             from freehand.hybrid.runtime import registry
             configured = self._config().get("runtimes", {})
@@ -191,7 +197,14 @@ class Service:
             return {"tools": tool_catalog(str(query.get("q", ""))[:200])}
         with Store(self.database) as store:
             if name == "projects":
-                return {"projects": store.list_projects()}
+                return {"projects": [p for p in store.list_projects() if p["id"] != MAIN_BOT_THREAD]}
+            if name == "main-chat":
+                if set(query) - {"before"}:
+                    raise ValueError("Main Bot chat is not scoped to a project.")
+                before = query.get("before")
+                return chat_history(store, MAIN_BOT_THREAD, before=int(before) if before is not None else None)
+            if name in {"task-overview", "library-index", "member-index"}:
+                return self._index(store, name)
             if name == "workflows":
                 project = field(query, "project_id", size=180)
                 store.get_project(project)
@@ -282,8 +295,37 @@ class Service:
         return {"note": vault.rollback(project, note, version=field(data, "version", size=80),
                                        expected_version=version, source=source)}
 
+    @staticmethod
+    def _index(store, name):
+        with store._tx() as db:
+            if name == "task-overview":
+                sql = """SELECT t.id,t.title,t.status,t.role,p.id project_id,p.name project_name
+                    FROM tasks t JOIN projects p ON p.id=t.project_id
+                    WHERE p.id!=? AND t.id NOT LIKE 'chat-%' ORDER BY t.updated DESC,t.id LIMIT 201"""
+            elif name == "library-index":
+                sql = """SELECT a.id,a.doc,a.task_id,p.id project_id,p.name project_name
+                    FROM hybrid_artifacts a JOIN projects p ON p.id=a.project_id
+                    WHERE p.id!=? ORDER BY a.rowid DESC LIMIT 201"""
+            else:
+                sql = """SELECT r.id,r.name,r.kind,r.preferred_runtime,r.preferred_model,
+                    p.id project_id,p.name project_name FROM roles r JOIN projects p ON p.id=r.project_id
+                    WHERE p.id!=? AND r.archived=0 ORDER BY p.created,r.created,r.id LIMIT 201"""
+            rows = [dict(row) for row in db.execute(sql, (MAIN_BOT_THREAD,)).fetchall()]
+        if name == "library-index":
+            for row in rows:
+                doc = json.loads(row.pop("doc"))
+                row.update({k: doc.get(k) for k in ("path", "version", "size")})
+        return {"items": rows[:200], "has_more": len(rows) > 200}
+
     def post(self, name: str, data: dict):
+        if data.get("project_id") == MAIN_BOT_THREAD:
+            raise ValueError("Use the main Bot conversation endpoint.")
         with self.lock, Store(self.database) as store:
+            if name in {"main-chat", "main-chat-retry"}:
+                if "project_id" in data:
+                    raise ValueError("Main Bot chat is not scoped to a project.")
+                kind = "chat" if name == "main-chat" else "chat-retry"
+                return self._chat(store, kind, dict(data, project_id=MAIN_BOT_THREAD))
             if name in {"memory-create", "memory-update", "memory-rollback"}:
                 return self._memory_write(store, name, data)
             if name.startswith("memory-candidate-"):
@@ -454,7 +496,9 @@ class Service:
         if name == "chat-retry":
             task = store.get_task(field(data, "task_id", size=180))
             options = save_bot_request(store, task["id"])
-            if not task["id"].startswith("chat-") or not options or task["status"] != "quota_limited":
+            is_main = task["project_id"] == MAIN_BOT_THREAD
+            if (is_main != (data.get("project_id") == MAIN_BOT_THREAD)
+                    or not task["id"].startswith("chat-") or not options or task["status"] != "quota_limited"):
                 raise ValueError("Only a chat turn waiting for quota can be retried here.")
         else:
             project = field(data, "project_id", size=180)
@@ -467,7 +511,8 @@ class Service:
             old = save_bot_request(store, task_id)
             prior = old["prior"] if old else chat_history(store, project, limit=16)["messages"]
             # A durable turn belongs to exactly one project even before it receives a response.
-            task = store.create_task(project, "项目聊天", role="主 bot", task_id=task_id)
+            task = store.create_task(project, MAIN_BOT_NAME if project == MAIN_BOT_THREAD else "项目聊天",
+                                     role="主 bot", task_id=task_id)
             options = {"runtime": runtime, "instruction": prompt, "prior": prior,
                        "model": field(data, "model", "", 180), "effort": field(data, "effort", "", 32)}
             options = dict(save_bot_request(store, task_id, options), request_id=request_id)
@@ -819,7 +864,8 @@ class Service:
             instruction = proposal_prompt(instruction, store.list_roles(task["project_id"]), data.get("prior"),
                                           public, artifact_ids)
         elif phase == "chat":
-            instruction = chat_prompt(instruction, data.get("prior", []))
+            instruction = chat_prompt(instruction, data.get("prior", []),
+                                      main_bot=task["project_id"] == MAIN_BOT_THREAD)
         configs = self._config().get("runtimes", {})
         model = field(data, "model", "", 180)
         effort = field(data, "effort", "", 32)

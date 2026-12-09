@@ -253,3 +253,11 @@ dialog::backdrop { background: #111a1688; }
 #bot-pane #chat-title { font-size: 1rem; }
 #bot-pane #chat-scroll { height: clamp(10rem, calc(100dvh - 21rem), 42rem); }
 #bot-pane #chat-text { padding: .65rem .8rem; border-radius: .75rem; }
+
+.index-rows { padding: 0 1rem 1rem; }
+.index-entry { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem .9rem; padding: .75rem 0;
+  border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.index-entry button { background: transparent; text-align: left; }
+.index-entry span { font-size: .83rem; }
+.index-projects { display: flex; flex-wrap: wrap; gap: .4rem; padding: .2rem 0 .75rem; }
+#plan-destination label { display: grid; margin-top: .8rem; gap: .4rem; }

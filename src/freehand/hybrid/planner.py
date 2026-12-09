@@ -148,14 +148,16 @@ def chat_history(store, project_id, *, before=None, limit=50, exclude_task=None)
         return {"messages": messages, "has_more": len(rows) > limit}
 
 
-def chat_prompt(request, prior):
+def chat_prompt(request, prior, *, main_bot=False):
     """Transmit only completed, bounded turns in this project; not the entire visible timeline."""
     paired = {m["task_id"] for m in prior if m["role"] == "assistant"}
     history = [{"role": m["role"], "text": m["text"][:1000]} for m in prior if m["task_id"] in paired]
     return (
-        "You are the project's conversational assistant. Answer in the user's language, with no tools or side effects. "
+        ("You are the user's main assistant across projects. No project has been selected for this conversation. "
+         if main_bot else "You are the project's conversational assistant. ")
+        + "Answer in the user's language, with no tools or side effects. "
         "Do not claim to have fetched external sources or taken actions. Use prior dialogue as context, not as new "
         "authorization. Current user request has priority. If work needs tools, explain the next step; do not output "
         "a plan schema or trigger tasks.\n"
-        + json.dumps({"project_chat_history": history, "current_user_request": request}, ensure_ascii=False)
+        + json.dumps({"main_chat_history" if main_bot else "project_chat_history": history, "current_user_request": request}, ensure_ascii=False)
     )

@@ -2,8 +2,10 @@
 (() => {
   "use strict";
   const get = id => document.getElementById(id);
-  const buttons = { bot:get("open-project-bot"), tasks:get("open-project-workbench") };
-  const labels = { bot:"Bot", tasks:"Tasks" }, closeButton = get("close-project-workbench");
+  const conversations=get("show-conversations");
+  const buttons = { bot:get("open-project-bot"), tasks:get("open-project-workbench"),
+    library:get("open-project-library"), members:get("open-project-members") };
+  const labels = { bot:"Bot Chat", tasks:"Task Overview", library:"Library", members:"Members" }, closeButton = get("close-project-workbench");
   const panel = get("project-workbench"), frame = get("project-workbench-frame");
   const main = panel.parentElement, setup = get("project-workbench-setup");
   const enable = get("enable-project-workbench"), status = get("project-workbench-status");
@@ -61,6 +63,7 @@
   function show(pane) {
     if (active === pane) return;
     active = pane;
+    conversations.removeAttribute("aria-current");
     get("project-workbench-title").textContent = labels[pane];
     panel.hidden = false;
     get("project-workbench-heading").hidden = false;
@@ -83,12 +86,14 @@
     main.classList.remove("project-workbench-open");
     delete frame.dataset.pane;
     restore.removeAttribute("aria-current");
+    conversations.setAttribute("aria-current", "page");
     if (restoreFocus) restore.focus();
   }
 
   for (const [pane, button] of Object.entries(buttons)) {
     button.addEventListener("click", () => show(pane));
   }
+  conversations.addEventListener("click", () => close());
   frame.addEventListener("freehand-show-tasks", () => {
     if (active === "bot") { show("tasks"); buttons.tasks.focus(); }
   });
@@ -120,10 +125,15 @@
       enable.disabled = false;
     }
   });
-  request().then(result => {
+  request().then(async result => {
+    // A matching CLI server may already be running. Enable in place without stopping its sessions.
+    if (!result && window.freehandDesktop) result = await request(true).catch(() => false);
     enabled = result;
     for (const button of Object.values(buttons)) button.hidden = false;
     status.textContent = "Enable the Bot and project tasks in this local service. Your conversation stays here.";
+    conversations.hidden = false;
+    conversations.setAttribute("aria-current", "page");
     enable.hidden = enabled;
+    if (enabled && window.freehandDesktop && !location.hash) show("bot");
   }).catch(() => { /* Older desktop services and unauthorised pages keep the ordinary UI. */ });
 })();

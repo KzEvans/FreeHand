@@ -41,7 +41,8 @@
     "Ask anything, or describe a task": "问个问题，或描述你想完成的任务",
     "Each conversation has its own local folder": "每个会话都有自己的本地工作目录",
     "General": "通用", "Tools & connections": "工具与连接", "Workspace & data": "工作区与数据",
-    "Tasks": "任务", "Project workbench": "项目工作台", "Enable workbench": "启用工作台",
+    "Bot Chat": "Bot 聊天", "Task Overview": "任务全景", "Library": "资料库", "Members": "成员",
+    "Conversation actions": "会话操作", "Tasks": "任务", "Project workbench": "项目工作台", "Enable workbench": "启用工作台",
     "Back to conversation": "返回会话", "Project workspace": "项目工作区",
     "Checking this local Freehand service…": "正在检查本地 Freehand 服务…",
     "Enable the Bot and project tasks in this local service. Your conversation stays here.":

@@ -30,19 +30,33 @@
       </span>
     </div>
     <nav class="primary-nav" aria-label="Navigation">
+      <button id="open-project-bot" class="nav-action" type="button" aria-controls="project-workbench" hidden>
+        <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H9l-5 4zM8 10h8"/></svg>
+        <span>Bot Chat</span></button>
+      <button id="show-conversations" class="nav-action" type="button" aria-controls="log" hidden>
+        <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14v10H9l-4 4zM9 9h6"/></svg>
+        <span>Conversations</span></button>
+      <button id="open-project-workbench" class="nav-action" type="button" aria-controls="project-workbench" hidden>
+        <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 1.5 1.5L8 5m-4 7 1.5 1.5L8 11m-4 7 1.5 1.5L8 17m3-11h9m-9 6h9m-9 6h9"/></svg>
+        <span>Task Overview</span></button>
+      <button id="open-project-library" class="nav-action" type="button" aria-controls="project-workbench" hidden>
+        <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h4v14H4zm7 0h3v14h-3zm5 1 3-1 4 13-3 1z"/></svg>
+        <span>Library</span></button>
+      <button id="open-project-members" class="nav-action" type="button" aria-controls="project-workbench" hidden>
+        <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
+             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m2-14a3 3 0 0 1 0 6m1 2a4 4 0 0 1 3 4v2"/></svg>
+        <span>Members</span></button>
+    </nav>
+    <nav class="primary-nav" aria-label="Conversation actions">
       <button id="new" class="new" type="button" aria-current="page"><span>New conversation</span>
         <kbd data-key="N"></kbd></button>
       <button id="quick" class="nav-action" type="button" title="Quick switcher" aria-label="Quick switcher"></button>
       <button id="inbox" class="nav-action" type="button" title="Activity: running, failed and unread conversations"
               aria-label="Activity"><span>Activity</span></button>
-      <button id="open-project-bot" class="nav-action" type="button" aria-controls="project-workbench" hidden>
-        <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
-             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H9l-5 4zM8 10h8"/></svg>
-        <span>Bot</span></button>
-      <button id="open-project-workbench" class="nav-action" type="button" aria-controls="project-workbench" hidden>
-        <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
-             stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 1.5 1.5L8 5m-4 7 1.5 1.5L8 11m-4 7 1.5 1.5L8 17m3-11h9m-9 6h9m-9 6h9"/></svg>
-        <span>Tasks</span></button>
     </nav>
     <label class="find" hidden><span class="sr">Search sessions</span>
       <input id="find" type="search" placeholder="Search sessions" autocomplete="off" spellcheck="false">

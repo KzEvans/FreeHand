@@ -1,5 +1,6 @@
 #project-workbench { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
-#project-workbench[hidden], #project-workbench [hidden], #open-project-workbench[hidden], #open-project-bot[hidden],
+#project-workbench[hidden], #project-workbench [hidden], #open-project-workbench[hidden], #open-project-bot[hidden], #open-project-library[hidden],
+#open-project-members[hidden], #show-conversations[hidden],
 #close-project-workbench[hidden], #project-workbench-heading[hidden] { display: none; }
 #project-workbench-frame { border: 0; flex: 1 1 0; width: 100%; min-height: 0; background: var(--bg); }
 #project-workbench-setup { padding: 24px; }
@@ -9,7 +10,9 @@
 .project-workbench-open #head .head-tools { display: none; }
 #close-project-workbench { margin-left: auto; }
 #project-workbench-heading h1 { cursor: default; }
-#open-project-bot .i, #open-project-workbench .i { width: 17px; height: 17px; flex: none; }
-#open-project-bot[aria-current], #open-project-workbench[aria-current] { background: var(--press); color: var(--ink); }
+:is(#open-project-bot,#open-project-workbench,#open-project-library,#open-project-members,#show-conversations) .i { width: 17px; height: 17px; flex: none; }
+:is(#open-project-bot,#open-project-workbench,#open-project-library,#open-project-members,#show-conversations)[aria-current] { background: var(--press); color: var(--ink); }
 body:has(.project-workbench-open) :is(#sessions .row, #new)[aria-current] { background: transparent; }
 body:has(.project-workbench-open) :is(#sessions .row, #new)[aria-current]:hover { background: var(--hover); }
+
+#side .primary-nav:not(:has(button:not([hidden]))) { display:none; }
