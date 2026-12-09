@@ -13,6 +13,8 @@ import selectors
 import shutil
 import signal
 import subprocess
+import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -28,6 +30,16 @@ _USAGE_KEYS = ("input_tokens", "output_tokens", "thinking_tokens", "total_tokens
                "cache_read_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 _VERSION = re.compile(r"\b(\d+)\.(\d+)\.(\d+)\b")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_TEXT_PROMPT = (
+    "You are a text-only collaborator. Answer the request using only the text supplied. "
+    "Do not take actions, access external resources, or claim to have done so. "
+    "State which evidence or verification is still missing."
+)
+_TEXT_SETTINGS = {
+    "fastMode": False, "disableAllHooks": True, "autoMemoryEnabled": False,
+    "disableClaudeAiConnectors": True, "syncClaudeAiPlugins": False, "syncClaudeAiSkills": False,
+    "permissions": {"deny": ["*"]},
+}
 
 
 def registry() -> list[dict]:
@@ -39,7 +51,7 @@ def registry() -> list[dict]:
              "billing": "subscription_only"} for key, model in DEFAULTS.items()]
 
 
-def _child_env(runtime):
+def _child_env(runtime, proposal_only=False):
     # Do not pass API keys, relay URLs, provider overrides, auth helpers or unrelated secrets.
     allow = ("HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME")
     env = {k: os.environ[k] for k in allow if k in os.environ}
@@ -47,6 +59,14 @@ def _child_env(runtime):
     env["PATH"] = os.pathsep.join(p for p in env.get("PATH", os.defpath).split(os.pathsep) if os.path.isabs(p))
     if runtime == "claude":
         env.update(CLAUDE_CODE_DISABLE_FAST_MODE="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
+        if proposal_only:
+            env.pop("TMPDIR", None)
+            env.update(CLAUDE_CODE_SAFE_MODE="1", CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING="1",
+                       CLAUDE_CODE_DISABLE_FILE_MENTIONS="1",
+                       CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS="1", CLAUDE_CODE_DISABLE_TERMINAL_TITLE="1",
+                       CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL="1",
+                       CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK="1", CLAUDE_CODE_DISABLE_SHELL_HEAD_START="1",
+                       ENABLE_CLAUDEAI_MCP_SERVERS="false")
     return env
 
 
@@ -104,12 +124,16 @@ def probe(runtime: str, cwd: Path | str) -> dict:
     """Read only local CLI version/auth status or subscription quota; no login, model or config edit."""
     if runtime not in DEFAULTS:
         raise ValueError("unknown runtime")
+    env = _child_env(runtime)
+    exe = shutil.which(runtime, path=env["PATH"]) if runtime != "native" else None
+    return _probe(runtime, cwd, env, exe)
+
+
+def _probe(runtime, cwd, env, exe):
     result = {"runtime": runtime, "installed": False, "version": None, "auth": "unknown",
               "quota": None, "overages": "unknown", "observed_at": time.time(), "ready": False}
     if runtime == "native":
         return dict(result, installed=True, reason="Native subscription authentication is checked by its own runner")
-    env = _child_env(runtime)
-    exe = shutil.which(runtime, path=env["PATH"])
     if not exe:
         return dict(result, reason="Official CLI not installed")
     cwd = Path(cwd).resolve(strict=True)
@@ -125,7 +149,11 @@ def probe(runtime: str, cwd: Path | str) -> dict:
             return dict(result, reason="No verified Claude subscription login")
         if data.get("apiProvider") not in (None, "firstParty"):
             return dict(result, reason="Third-party Claude provider rejected")
-        return dict(result, auth="subscription", ready=True, reason="Confirm account scope and no-credit policy")
+        # Only individually subscribed accounts are eligible for restricted unattended jobs:
+        # Team/Enterprise can receive server-managed hooks, which outrank --settings and safe mode.
+        individual = data.get("apiProvider") == "firstParty" and data.get("subscriptionType") in ("pro", "max")
+        return dict(result, auth="subscription", ready=True, individual_subscription=individual,
+                    reason="Confirm account scope and no-credit policy")
     cfg = _google_settings(env)
     if (cfg is None or cfg.get("modelProvider", "") != "" or cfg.get("gcp")
             or cfg.get("customModelsConfig")):
@@ -175,7 +203,11 @@ def _session(value):
     return parsed if parsed == value.lower() else None
 
 
-def _plan(runtime, model, effort, fast, resume_id):
+def _plan(runtime, model, effort, fast, resume_id, proposal_only=False):
+    if type(proposal_only) is not bool:
+        raise ValueError("Text-only mode must be an explicit boolean")
+    if proposal_only and (runtime != "claude" or resume_id is not None):
+        raise ValueError("Text-only mode requires Claude and cannot resume any session")
     if runtime not in ("claude", "agy"):
         raise ValueError("Use the native runner for FreeHand tasks")
     if fast:
@@ -191,9 +223,18 @@ def _plan(runtime, model, effort, fast, resume_id):
     if resume_id is not None and not _session(resume_id):
         raise ValueError("Resume requires the exact stored backend session UUID")
     if runtime == "claude":
-        argv = ["--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "default",
-                "--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "",
-                "--settings", '{"fastMode":false,"disableAllHooks":true}', "--model", model]
+        argv = ["--print", "--output-format", "stream-json", "--verbose", "--disable-slash-commands",
+                "--strict-mcp-config", "--setting-sources", "", "--model", model]
+        if proposal_only:
+            # --bare deliberately isn't used: it does not read the subscribed user's OAuth login.
+            # https://code.claude.com/docs/en/cli-reference
+            argv.extend(["--safe-mode", "--restricted", "--input-format", "text", "--tools", "", "--disallowedTools", "*",
+                         "--mcp-config", '{"mcpServers":{}}', "--permission-mode", "dontAsk", "--no-chrome",
+                         "--no-session-persistence", "--system-prompt-snapshot", "off",
+                         "--system-prompt", _TEXT_PROMPT, "--max-turns", "1", "--settings",
+                         json.dumps(_TEXT_SETTINGS, separators=(",", ":"))])
+        else:
+            argv.extend(["--permission-mode", "default", "--settings", '{"fastMode":false,"disableAllHooks":true}'])
         if resume_id:
             argv.extend(["--resume", resume_id])
     else:
@@ -204,6 +245,38 @@ def _plan(runtime, model, effort, fast, resume_id):
     if effort is not None:
         argv.extend(["--effort", effort])
     return argv
+
+
+def _local_policy_paths(home: Path):
+    """Check known endpoint management sources by presence alone; never read stored auth/policy data."""
+    # https://code.claude.com/docs/en/managed-settings#where-each-mechanism-stores-the-policy
+    if not home.is_absolute():
+        raise ValueError("Cannot verify home for text-only mode")
+    paths = [home / ".claude" / "remote-settings.json"]
+    if sys.platform == "darwin":
+        import pwd
+
+        user = pwd.getpwuid(os.getuid()).pw_name
+        domain = "com.anthropic.claudecode.plist"
+        prefs = Path("/Library/Managed Preferences")
+        paths.extend([prefs / domain, prefs / user / domain, Path("/Library/Preferences") / domain,
+                      home / "Library" / "Preferences" / domain])
+        system = Path("/Library/Application Support/ClaudeCode")
+    elif sys.platform.startswith("linux"):
+        system = Path("/etc/claude-code")
+    else:
+        raise ValueError("Unknown endpoint management layout for text-only mode")
+    return [*paths, *(system / name for name in ("managed-settings.json", "managed-settings.d", "managed-mcp.json"))]
+
+
+def _check_local_text_policy(env):
+    # Managed hooks run even in safe mode. Do not try to override an organization policy.
+    for path in _local_policy_paths(Path(env.get("HOME", ""))):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError("Text-only mode unavailable with Claude managed settings on this device")
 
 
 class StreamNormalizer:
@@ -343,6 +416,84 @@ class StreamNormalizer:
         return out
 
 
+class _TextModeViolation(ValueError):
+    """Provider stream did not establish the text-only contract."""
+
+
+class _TextOnlyClaude(StreamNormalizer):
+    _INIT_EMPTY = ("tools", "mcp_servers", "slash_commands", "skills", "plugins")
+    _EXTENSIONS = ("terminal_slash_commands", "agents", "plugin_errors")
+
+    def __init__(self, cwd):
+        super().__init__("claude", cwd)
+        self.init_seen = False
+        self.result_seen = False
+
+    @staticmethod
+    def _check_no_server_tools(body):
+        usage = body.get("usage")
+        if isinstance(usage, dict):
+            server_uses = usage.get("server_tool_use")
+            if server_uses is not None and (not isinstance(server_uses, dict) or
+                    any(type(v) is not int or v != 0 for v in server_uses.values())):
+                raise _TextModeViolation
+
+    def feed(self, raw):
+        # We never request partial/provider extension messages. Reject unknown frame types instead
+        # of interpreting them as text or allowing an unknown tool, hook or subprocess event.
+        tag, subtype = raw.get("type"), raw.get("subtype")
+        if raw.get("parent_tool_use_id") is not None or raw.get("agent_id") is not None:
+            raise _TextModeViolation
+        if raw.get("fast_mode_state") not in (None, "off", "disabled"):
+            raise _TextModeViolation
+        sid = _session(raw.get("session_id"))
+        if self.init_seen and sid != self.session:
+            raise _TextModeViolation
+        if tag == "system" and subtype == "init":
+            if (self.init_seen or self.result_seen or not sid or raw.get("cwd") != str(self.cwd)
+                    or raw.get("permissionMode") != "dontAsk" or not isinstance(raw.get("model"), str)
+                    or any(raw.get(k) != [] for k in self._INIT_EMPTY)
+                    or any(raw.get(k, []) != [] for k in self._EXTENSIONS)):
+                raise _TextModeViolation
+            self.init_seen = True
+        elif tag == "assistant":
+            msg = raw.get("message")
+            if not self.init_seen or self.result_seen or not isinstance(msg, dict):
+                raise _TextModeViolation
+            content = msg.get("content")
+            if not isinstance(content, list) or any(
+                not isinstance(block, dict) or block.get("type") not in ("text", "thinking", "redacted_thinking")
+                for block in content
+            ) or msg.get("stop_reason") in ("tool_use", "pause_turn"):
+                raise _TextModeViolation
+            self._check_no_server_tools(msg)
+        elif tag == "result":
+            if self.result_seen or raw.get("permission_denials", []) != [] or any(
+                raw.get(k) is not None for k in ("local_command", "deferred_tool_use", "structured_output", "resume_reason")
+            ):
+                raise _TextModeViolation
+            self._check_no_server_tools(raw)
+            self.result_seen = True
+            if subtype == "success" and raw.get("is_error") is False:
+                text = raw.get("result")
+                model_usage = raw.get("modelUsage", {})
+                if (not self.init_seen or type(raw.get("num_turns")) is not int or raw["num_turns"] != 1
+                        or raw.get("stop_reason") != "end_turn" or not isinstance(text, str) or not text.strip()
+                        or not isinstance(model_usage, dict) or set(model_usage) - {self.effective_model}):
+                    raise _TextModeViolation
+        elif tag == "rate_limit_event" or tag == "system" and subtype in ("api_retry", "status"):
+            return []
+        else:
+            raise _TextModeViolation
+        events = super().feed(raw)
+        # Do not expose assistant fragments, session IDs or provider internal metadata. Only the
+        # final result text can be used, after _stream also checks process exit and the whole stream.
+        if self.terminal and self.terminal["kind"] == "completed":
+            self.terminal.pop("session_id", None)
+            self.terminal["proposal_only"] = True
+        return [{k: v for k, v in e.items() if k != "session_id"} for e in events if e["kind"] in ("settings", "usage")]
+
+
 def _interrupt(proc):
     # A descendant may still have the pipe open after the CLI exited; signal the *owned* process group.
     if proc.returncode is not None:
@@ -423,12 +574,13 @@ def _stream(proc, data, normalizer, model, cancel, deadline):
                     obj = _object(line)
                     if not isinstance(obj, dict):
                         raise ValueError("Invalid provider JSON; no verified result")
-                    for ev in normalizer.feed(obj):
-                        # Locked first-party model IDs must not silently fall back to another model.
-                        if normalizer.effective_model and normalizer.effective_model != model:
-                            _interrupt(proc)
-                            yield _problem("unsupported", "Backend reported a different model; check availability")
-                            return
+                    events = normalizer.feed(obj)
+                    # Check even on a frame without display events (e.g. restricted assistant text).
+                    if normalizer.effective_model and normalizer.effective_model != model:
+                        _interrupt(proc)
+                        yield _problem("unsupported", "Backend reported a different model; check availability")
+                        return
+                    for ev in events:
                         yield ev
         # Some CLIs close stdout before exiting. Timeouts/cancel still apply after the last frame.
         while proc.poll() is None:
@@ -456,12 +608,16 @@ def _stream(proc, data, normalizer, model, cancel, deadline):
 
 def run_external(runtime: str, prompt: str, *, cwd: Path | str, model: str, account_verified: bool = False,
                  overages_disabled: bool = False, effort: str | None = None, fast: bool = False,
-                 resume_id: str | None = None, cancel: Event | None = None, timeout: float = 600) -> Iterator[dict]:
+                 resume_id: str | None = None, cancel: Event | None = None, timeout: float = 600,
+                 proposal_only: bool = False) -> Iterator[dict]:
     """Run one foreground turn in an assigned local project. A terminal event is *not* end-to-end acceptance.
 
     account_verified and overages_disabled describe a trusted, local operator's confirmation for this account.
     They are mandatory in addition to the read-only CLI checks. Never infer or enable them from model output.
     Fresh CLI probes deliberately precede inference. Pass an explicit session ID to resume; never "latest".
+    With proposal_only=True, run one non-resumable text-only Claude turn in a fresh empty directory.
+    Use only the completed event's text as untrusted prose, never as tool calls. This mode restricts the
+    official CLI's capabilities, not the operating-system privileges of a malicious local installation.
     """
     if os.name != "posix":
         yield _problem("unsupported", "Hybrid runners currently require macOS or POSIX")
@@ -469,47 +625,71 @@ def run_external(runtime: str, prompt: str, *, cwd: Path | str, model: str, acco
     if account_verified is not True or overages_disabled is not True:
         yield _problem("budget", "Confirm this subscription account and disable extra-credit usage before running")
         return
-    if not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode("utf-8")) > MAX_FRAME:
-        yield _problem("input", "Expected a nonempty prompt at most 2 MiB")
-        return
     try:
-        args = _plan(runtime, model, effort, fast, resume_id)
-        cwd = Path(cwd).resolve(strict=True)
-        if not cwd.is_dir() or not 0 < timeout <= 86_400:
-            raise ValueError("Invalid workspace or timeout")
-        state = probe(runtime, cwd)
-    except (OSError, TypeError, ValueError) as exc:
-        yield _problem("unsupported", str(exc))
-        return
-    if not state["ready"]:
-        code = state.get("code", "auth" if state["auth"] == "unknown" else "budget")
-        yield _problem(code if state["installed"] else "unsupported", state["reason"])
+        valid_prompt = isinstance(prompt, str) and prompt.strip() and len(prompt.encode("utf-8")) <= MAX_FRAME
+    except UnicodeError:
+        valid_prompt = False
+    if not valid_prompt:
+        yield _problem("input", "Expected a nonempty prompt at most 2 MiB")
         return
     if cancel is not None and cancel.is_set():
         yield _event("cancelled", reason="Stopped before launch")
         return
-    env = _child_env(runtime)
-    exe = shutil.which(runtime, path=env["PATH"])
-    if not exe:
-        yield _problem("unsupported", "Official CLI disappeared before launch")
-        return
-    # Prompts travel on stdin, not in ps output. Stream-json encoding keeps literal newlines within one AGY turn.
-    body = json.dumps({"event": "user", "message": {"content": prompt}}) if runtime == "agy" else prompt
-    try:
-        proc = subprocess.Popen([exe, *args], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, start_new_session=True, bufsize=0)
-    except OSError:
-        yield _problem("launch", "Official CLI could not start")
-        return
     with contextlib.ExitStack() as stack:
+        try:
+            args = _plan(runtime, model, effort, fast, resume_id, proposal_only)
+            cwd = Path(cwd).resolve(strict=True)
+            if not cwd.is_dir() or not 0 < timeout <= 86_400:
+                raise ValueError("Invalid workspace or timeout")
+            env = _child_env(runtime, proposal_only)
+            if proposal_only:
+                _check_local_text_policy(env)
+                # No project-config discovery; don't honor a TMPDIR that could point into the repo.
+                cwd = Path(stack.enter_context(tempfile.TemporaryDirectory(
+                    prefix="freehand-claude-text-", dir="/tmp"))).resolve()
+            exe = shutil.which(runtime, path=env["PATH"])
+            if exe:
+                exe = str(Path(exe).resolve(strict=True))  # the same binary for probe and invocation
+            state = _probe(runtime, cwd, env, exe)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            yield _problem("unsupported", str(exc) if isinstance(exc, ValueError) else
+                           "Could not verify the official runtime or local configuration")
+            return
+        if not state["ready"]:
+            code = state.get("code", "auth" if state["auth"] == "unknown" else "budget")
+            yield _problem(code if state["installed"] else "unsupported", state["reason"])
+            return
+        if proposal_only and not state.get("individual_subscription"):
+            yield _problem("auth", "Text-only mode requires an observable, personal Claude Pro or Max login")
+            return
+        if cancel is not None and cancel.is_set():
+            yield _event("cancelled", reason="Stopped before launch")
+            return
+        # Prompts travel on stdin, not in ps output. Never give a proposal command-shaped first line.
+        if proposal_only:
+            body = "User request (text):\n\n" + prompt
+        elif runtime == "agy":
+            body = json.dumps({"event": "user", "message": {"content": prompt}})
+        else:
+            body = prompt
+        try:
+            proc = subprocess.Popen([exe, *args], cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, start_new_session=True, bufsize=0)
+        except OSError:
+            yield _problem("launch", "Official CLI could not start")
+            return
         for pipe in (proc.stdin, proc.stdout, proc.stderr):
             stack.callback(pipe.close)
         stack.callback(_interrupt, proc)
+        mode = {"proposal_only": True} if proposal_only else {}
         yield _event("started", runtime=runtime, version=state["version"], requested_model=model,
-                     requested_effort=effort, requested_fast=False, session_id=resume_id)
+                     requested_effort=effort, requested_fast=False, session_id=resume_id, **mode)
         try:
-            yield from _stream(proc, (body + "\n").encode(), StreamNormalizer(runtime, cwd, resume_id), model,
-                               cancel, time.monotonic() + timeout)
+            normalizer = _TextOnlyClaude(cwd) if proposal_only else StreamNormalizer(runtime, cwd, resume_id)
+            yield from _stream(proc, (body + "\n").encode(), normalizer, model, cancel, time.monotonic() + timeout)
+        except _TextModeViolation:
+            _interrupt(proc)
+            yield _problem("permission", "Text-only mode rejected an unexpected provider event or capability")
         except (OSError, ValueError):
             # Never echo a raw provider frame on parse failure.
             _interrupt(proc)

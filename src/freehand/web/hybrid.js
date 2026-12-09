@@ -10,6 +10,14 @@
     failed: "失败", verified: "已验收", completed: "已完成", succeeded: "成功", complete: "已完成"
   };
   const statusText = s => labels[s] || String(s || "状态未知");
+  const planLabel = {pending:"待审阅", approved:"已批准", rejected:"已驳回"};
+  const workerMode = mode => mode === "text" ? "无工具 · 批准后可调度"
+    : mode === "manual" ? "手动任务 · 需另行确认" : "执行方式未确认";
+  const workerStatus = task => task?.status === "partial" ? "待人工验收" : statusText(task?.status);
+  const memoryStatus = {pending:"待审阅", publishing:"待核对保存结果", applied:"已发布", rejected:"已驳回",
+    dismissed:"已停止审阅", proposed:"候选", verified:"已验收", confirmed:"已确认", hypothesis:"假设"};
+  const memoryCategory = {decision:"决定", evidence:"证据", fact:"事实", hypothesis:"假设", preference:"偏好",
+    role:"角色", skill:"技能"};
   const key = s => String(s == null ? "" : s);
   function edgeData(data) {
     const tasks = data.tasks || [], ids = new Set(tasks.map(t => key(t.id)));
@@ -98,6 +106,7 @@
     projects:[], project:null, selected:ROOT, board:null, drawn:null, caps:[], snap:"", epoch:0, read:0,
     after:null, formPending:false, pending:false, suppress:false, pausedRefresh:false, modalProject:null,
     folded:new Set(), positions:{}, camera:null, list:matchMedia("(max-width:660px)").matches, viewUserSet:false,
+    direct:null, directObserver:null,
   };
   const known = id => ui.board?.tasks?.some(t => key(t.id) === key(id));
   function prefsKey() { return "freehand:hybrid:layout:v1:"+ui.project; }
@@ -149,6 +158,7 @@
     const locked = ui.pending || ui.formPending;
     $("submit").disabled = locked;
     $("dismiss").disabled = ui.formPending;
+    $("reject-plan").disabled = locked;
     $("refresh").disabled = locked;
     for (const b of document.querySelectorAll("#inspector button[data-mutation]")) {
       b.disabled = locked || $("sync").dataset.ok !== "true";
@@ -184,6 +194,7 @@
   }
   async function switchProject(id) {
     ++ui.epoch; ++ui.read; ui.project = id; ui.board = null; ui.snap=""; ui.selected=ROOT;
+    ui.direct=null;
     for (const k of ["search","status-filter","role-filter","time-filter"]) $(k).value="";
     restoreView(); render(); await loadBoard();
   }
@@ -359,9 +370,159 @@
     if (v==null || v==="") return;
     const d=el("div",null,"datum"); d.append(el("span",k,"datum-label"),el("span",v)); parent.append(d);
   }
+  function plans() { return (ui.board?.plans || []).filter(p=>p?.id && Array.isArray(p.nodes)); }
+  function planFor(id) {
+    return plans().find(p=>key(p.origin_task_id)===id || Object.values(p.task_ids||{}).includes(id));
+  }
+  function canDispatch(plan) {
+    if (plan.status!=="approved") return false;
+    const tasks=ui.drawn.taskBy, ids=plan.task_ids||{};
+    if (Object.values(ids).some(id=>["running","cancel_requested"].includes(tasks.get(key(id))?.status))) return false;
+    return plan.nodes.some(node=>node.mode==="text"
+      && ["queued","quota_limited"].includes(tasks.get(key(ids[node.id]))?.status)
+      && (node.depends_on||[]).every(d=>tasks.get(key(ids[d]))?.status==="verified"));
+  }
+  function dispatchNote(result, verb) {
+    const d=result?.dispatch||{}, started=d.started?.length||0, held=d.held||[];
+    if (started || held.length) return verb+`。已启动 ${started} 项；暂缓 ${held.length} 项。`
+      +(held[0]?.reason ? " "+held[0].reason : "");
+    return verb+"。没有可立即启动的无工具任务。";
+  }
+  function presentDirect(plan, item, outline) {
+    const armed=ui.direct;
+    if (!armed || armed.sent || !Number.isInteger(plan.revision) || !plan.digest) return;
+    function visible(n) {
+      const r=n.getBoundingClientRect();
+      return r.width>0 && r.height>0 && n.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+    }
+    function afterPaint() {
+      requestAnimationFrame(()=>requestAnimationFrame(async ()=>{
+        if (ui.direct!==armed || armed.sent || ui.pending || armed.project!==ui.project || ui.selected!==ROOT
+          || !item.isConnected || document.hidden || $("dialog").open || !visible(item.querySelector("h5"))
+          || !visible(outline.firstElementChild)) return;
+        armed.sent=true; ui.pending=true; busyControls(); ui.directObserver?.disconnect();
+        try {
+          const r=await api("plan-presented",{project_id:armed.project,plan_id:plan.id,
+            revision:plan.revision,digest:plan.digest});
+          if (ui.project===armed.project) { report(dispatchNote(r,"计划已展示并提交调度")); await loadBoard(); }
+        } catch(e) {
+          if (ui.project===armed.project) report(e.message+" 请刷新后手动审阅，不会自动重试。",true);
+        } finally {
+          if (ui.direct===armed) ui.direct=null;
+          ui.pending=false; busyControls();
+          if (item.isConnected) render();
+        }
+      }));
+    }
+    if (typeof IntersectionObserver!=="undefined") {
+      ui.directObserver=new IntersectionObserver(afterPaint,{threshold:[0,.5,1]});
+      ui.directObserver.observe(item.querySelector("h5")); ui.directObserver.observe(outline.firstElementChild);
+    }
+    if (!armed.scrolled) {
+      armed.scrolled=true; item.scrollIntoView({block:"start"});
+    }
+    afterPaint();
+  }
+  function projectPlans(host) {
+    const rows=plans().sort((a,b)=>ageMs(b.updated) - ageMs(a.updated));
+    const planner=[...ui.board.tasks].reverse().find(t=>key(t.id).startsWith("bot-"));
+    const section=el("section",null,"plans"), heading=el("h4","主 bot 计划");
+    heading.id="plan-heading"; section.setAttribute("aria-labelledby",heading.id); section.append(heading);
+    if (planner && !rows.some(p=>key(p.origin_task_id)===key(planner.id))) {
+      const msg=el("p","最近规划请求："+statusText(planner.status),"muted");
+      section.append(msg,bttn("查看规划请求",()=>reveal(key(planner.id))));
+    }
+    if (!rows.length && !planner) section.append(el("p","先生成草案，核对任务与依赖后再批准。","muted"));
+    const pending=rows.filter(p=>p.status==="pending"), history=rows.filter(p=>p.status!=="pending");
+    function card(plan) {
+      const item=el("article",null,"plan-card"), title=el("h5",plan.title || "未命名计划"), actions=el("div",null,"actions");
+      item.dataset.planId=key(plan.id); item.dataset.planStatus=key(plan.status);
+      const state=el("span",planLabel[plan.status]||"状态未确认","tag");
+      const mode=plan.nodes.filter(n=>n.mode==="text").length;
+      item.append(state,title,el("p",`${plan.nodes.length} 项 · ${mode} 项无工具`,"kind"));
+      const pending=plan.status==="pending";
+      const present=pending && plan.revision===1 && plan.dispatch_options?.direct===true
+        && plan.nodes.length && ui.direct?.project===ui.project
+        && ui.direct.task===key(plan.origin_task_id) && !ui.direct.sent;
+      if (present) {
+        const list=el("ol",null,"direct-outline"), nodes=new Map(plan.nodes.map(n=>[n.id,n.title]));
+        item.classList.add("direct-plan");
+        item.append(el("p","你已选择展示后调度；只有无工具任务能自动启动。","muted"));
+        for (const node of plan.nodes) {
+          const li=el("li",null,"direct-node");
+          li.append(el("strong",node.title||node.id),el("span",workerMode(node.mode),"kind"));
+          const deps=(node.depends_on||[]).map(d=>nodes.get(d)||d);
+          if (deps.length) li.append(el("span","前置："+deps.join("、"),"kind"));
+          list.append(li);
+        }
+        item.append(list);
+        requestAnimationFrame(()=>{if(item.isConnected)presentDirect(plan,item,list);});
+      }
+      const open=bttn(pending?"审阅计划":"查看计划",()=>openPlan(key(plan.id)),pending?"primary":"");
+      open.dataset.openPlan="1"; open.setAttribute("aria-label",open.textContent+"："+title.textContent);
+      actions.append(open); item.append(actions); return item;
+    }
+    for (const plan of pending) section.append(card(plan));
+    if (history.length) {
+      const entries=[...history]; section.append(card(entries.shift()));
+      if (entries.length) {
+        const archive=el("details"); archive.append(el("summary","更多已审计划（"+entries.length+"）"));
+        for (const plan of entries) archive.append(card(plan));
+        section.append(archive);
+      }
+    }
+    host.append(section);
+  }
+  function openPlan(id) {
+    if ($("dialog").open || ui.pending || ui.formPending) return;
+    const plan=plans().find(p=>key(p.id)===id);
+    if (!plan) return;
+    if (ui.direct?.task===key(plan.origin_task_id) && !ui.direct.sent) ui.direct=null;
+    const pending=plan.status==="pending" && Number.isInteger(plan.revision) && Boolean(plan.digest);
+    const dispatch=canDispatch(plan), nodes=plan.nodes, roles=new Map((ui.board.roles||[]).map(r=>[r.id,r.name]));
+    const names=new Map(nodes.map(n=>[n.id,n.title])), fields=$("fields");
+    const wrapper=el("section",null,"plan-preview");
+    $("dialog-title").textContent=plan.title||"项目计划";
+    $("dialog-help").textContent=pending
+      ? "批准会按本版本生成任务，并启动条件满足的无工具任务。手动任务不会启动；输出仍需验收。"
+      : dispatch ? "确认后只尝试仍待调度或等待额度、且前置已验收的无工具任务。不走付费通道。"
+        : "查看计划记录；不会启动模型。无工具不等于已验收，手动任务需要单独确认后运行。";
+    wrapper.append(el("span",planLabel[plan.status]||"状态未确认","tag"));
+    dataRow(wrapper,"审阅版本",plan.revision); dataRow(wrapper,"内容指纹",plan.digest);
+    if (known(plan.origin_task_id)) wrapper.append(bttn("查看原始规划请求",()=>{
+      $("dialog").close(); reveal(key(plan.origin_task_id));
+    }));
+    const list=el("ol",null,"plan-nodes");
+    for (const node of nodes) {
+      const item=el("li",null,"plan-node"), task=ui.drawn.taskBy.get(key(plan.task_ids?.[node.id]));
+      item.append(el("h3",node.title||node.id),el("span",workerMode(node.mode),"tag"));
+      dataRow(item,"所属节点",node.parent_id ? (names.get(node.parent_id)||node.parent_id) : "计划顶层");
+      dataRow(item,"前置依赖",(node.depends_on||[]).map(d=>names.get(d)||d).join("、")||"无");
+      dataRow(item,"角色",node.role_id ? roles.get(node.role_id)||node.role_id : "未指定");
+      dataRow(item,"角色版本",plan.role_versions?.[node.role_id]);
+      dataRow(item,"优先级",node.priority); dataRow(item,"验收条件",node.acceptance);
+      item.append(el("p",node.instruction || "未提供任务要求","plan-instruction"));
+      if (task) item.append(bttn("查看任务 · "+workerStatus(task),()=>{
+        $("dialog").close(); reveal(key(task.id));
+      }));
+      list.append(item);
+    }
+    wrapper.append(list);
+    if (plan.status==="approved") wrapper.append(bttn("继续这项计划",()=>{
+      $("dialog").close(); showForm("bot",id);
+    }));
+    fields.replaceChildren(wrapper);
+    $("form-error").hidden=true; $("reject-plan").textContent="驳回计划"; $("reject-plan").hidden=!pending;
+    $("submit").hidden=!pending && !dispatch; $("submit").className="primary";
+    $("submit").textContent=pending?"批准并调度":"确认调度待办";
+    ui.after=pending||dispatch ? {type:pending?"plan-review":"plan-dispatch",project:ui.project,
+      planId:id,revision:plan.revision,digest:plan.digest} : null;
+    $("dialog").showModal(); $("dismiss").focus({preventScroll:true});
+  }
   function wrappedAction(action) { return () => taskControl(action); }
   function inspector() {
     const box=$("inspector"), b=ui.board;
+    ui.directObserver?.disconnect(); ui.directObserver=null;
     box.replaceChildren(el("p","NODE INSPECTOR","kicker"));
     if (!b) { box.append(el("h3","项目详情"),el("p","加载项目后，在图中选择一个节点。","muted")); return; }
     const g=ui.drawn, id=ui.selected,t=g?.taskBy.get(id);
@@ -376,11 +537,12 @@
       saveView(); render(); if (g.restricted) report("筛选期间自动展开匹配路径；清除筛选后应用折叠状态。");
     }));
     nav.append(bttn(t?"＋ 子任务":"＋ 添加任务",()=>showForm("task"),"",true));
-    if(!t) nav.append(bttn("向主 bot 提问",()=>showForm("bot"),"primary",true),
+    if(!t) nav.append(bttn("让主 bot 拟计划",()=>showForm("bot"),"primary",true),
       bttn("仅记录留言",()=>showForm("message"),"",true), bttn("用量与时间线",projectHistory),
       bttn("项目记忆",projectMemory), bttn("新建固定角色",()=>showForm("role"),"",true));
     box.append(nav);
     if (t) {
+      const plan=planFor(id), origin=id.startsWith("bot-"), worker=plan?.nodes?.find(n=>key(plan.task_ids?.[n.id])===id);
       dataRow(box,"负责人",t.role||"未分派"); dataRow(box,"指令版本",t.revision);
       dataRow(box,"更新",labelDate(t.updated)); dataRow(box,"任务编号",id); dataRow(box,"优先级",t.priority); dataRow(box,"等待原因",t.reason||t.wait_reason);
       if (t.instruction) { box.append(el("h4","当前要求"),el("p",t.instruction,"note-body")); }
@@ -391,11 +553,21 @@
         return target? bttn(target.title+" · "+statusText(target.status),()=>reveal(key(target.id))) : key(d.depends_on);
       }));
       const actions=el("div",null,"actions");
-      actions.append(bttn("补充要求",()=>showForm("revise"),"",true),
-        bttn("调整优先级",()=>showForm("priority"),"",true),
-        bttn("指派角色",()=>showForm("assign"),"",true), bttn("新建临时角色",()=>showForm("role"),"",true));
-      if(t.status==="queued") actions.append(bttn("设置依赖",()=>showForm("dependency"),"",true));
-      if (!["running","cancel_requested","verified","cancelled"].includes(t.status)) {
+      if (plan) actions.append(bttn("查看关联计划",()=>openPlan(key(plan.id))));
+      if (origin) {
+        actions.append(bttn("回到项目计划",()=>reveal(ROOT)));
+        if (t.status==="quota_limited") actions.append(bttn("重试生成计划",()=>showForm("bot-retry"),"",true));
+      } else if (worker) {
+        box.append(el("p",workerMode(worker.mode)+"。已批准的要求与依赖保持原样。","muted"));
+        if(t.status==="partial") box.append(el("p","已有候选输出，等你核查证据后再验收。","muted"));
+      } else {
+        actions.append(bttn("补充要求",()=>showForm("revise"),"",true),
+          bttn("调整优先级",()=>showForm("priority"),"",true),
+          bttn("指派角色",()=>showForm("assign"),"",true), bttn("新建临时角色",()=>showForm("role"),"",true));
+        if(t.status==="queued") actions.append(bttn("设置依赖",()=>showForm("dependency"),"",true));
+      }
+      if (!origin && (!worker||worker.mode==="manual")
+        && !["running","cancel_requested","verified","cancelled"].includes(t.status)) {
         actions.append(bttn("运行任务",()=>showForm("run"),"primary",true));
       }
       if (["running","queued","waiting_resource","quota_limited","waiting_user"].includes(t.status)) {
@@ -405,8 +577,11 @@
       if (!["verified","cancelled","cancel_requested"].includes(t.status)) {
         actions.append(bttn("取消任务",()=>showForm("cancel"),"risk",true));
       }
-      if (t.status==="partial") {
+      if (!origin && t.status==="partial") {
         actions.append(bttn("记录验收",()=>showForm("verify"),"",true));
+      }
+      if (!origin && t.status==="verified") {
+        actions.append(bttn("提议项目记忆",()=>showForm("memory-candidate-stage"),"",true));
       }
       box.append(el("h4","任务操作"),actions);
       const attempts=(b.attempts||[]).filter(a=>key(a.task_id)===id);
@@ -429,6 +604,7 @@
         const link=el("a",name); link.href=url; link.rel="noopener noreferrer"; link.target="_blank"; return link;
       }));
     } else {
+      projectPlans(box);
       dataRow(box,"项目编号",b.project.id); dataRow(box,"创建",labelDate(b.project.created));
       dataRow(box,"直属任务",nodes.length); dataRow(box,"全部任务",b.tasks.length);
     }
@@ -478,8 +654,12 @@
       {value:"claude-opus-5-5",placeholder:"留空则采用已验证配置",max:200});
     const effort=field("effort","请求思考程度","select",{options:[["","跟随运行时默认"]]});
     field("fast","服务加速","select",{options:[["","关闭 · 仅订阅不使用额外 credits"]],disabled:true});
-    field("workspace","服务启动目录内的相对工作目录","input",{required:true,value:".",placeholder:"例如 . 或 apps/demo",max:1000});
-    field("instruction","本次要求","textarea",{required:true,value:t.instruction||t.title,max:16000});
+    const plan=planFor(key(t.id));
+    const workspace=field("workspace","服务启动目录内的相对工作目录","input",{
+      required:true,value:plan?.dispatch_options?.workspace||".",placeholder:"例如 . 或 apps/demo",max:1000
+    });
+    const instruction=field("instruction","本次要求","textarea",{required:true,value:t.instruction||t.title,max:16000});
+    workspace.readOnly=instruction.readOnly=Boolean(plan);
     const desc=el("p","","muted"); $("fields").append(desc);
     function refreshRoute(initial=false) {
       const cap=ui.caps.find(c=>c.id===route.value);
@@ -498,28 +678,71 @@
   }
   async function projectMemory() {
     const project=ui.project, dlg=$("dialog");
-    if(!project || dlg.open)return;
-    $("dialog-title").textContent="项目记忆"; $("dialog-help").textContent="此处只读展示当前项目专用目录内的笔记。";
-    $("form-error").hidden=true; $("submit").hidden=true;
-    const note=el("div","正在读取…","muted"); $("fields").replaceChildren(note); dlg.showModal();
-    try {
-      const d=await api("memory?project_id="+encodeURIComponent(project));
-      if(!dlg.open||!note.isConnected||project!==ui.project)return;
-      const rows=d.notes || []; note.textContent=rows.length?"":"当前没有已索引的笔记。";
-      for(const r of rows){
-        const det=el("details");
-        det.append(el("summary",r.title||r.name||r.path||r.id),
-          el("p",r.body||r.text||r.summary||r.path||r.id,"note-body"));
-        dataRow(det,"版本",r.version);dataRow(det,"来源",r.source);dataRow(det,"状态",r.status);note.append(det);
-      }
-    } catch(e) {if(note.isConnected)note.textContent="项目记忆不可读："+e.message;}
+    if(!project || dlg.open || ui.pending || ui.formPending)return;
+    $("dialog-title").textContent="项目记忆";
+    $("dialog-help").textContent="仅查看当前项目专用目录。候选要经你核对后才发布到 Obsidian。";
+    const query="?project_id="+encodeURIComponent(project), pane=el("div",null,"memory-view");
+    const nav=el("div",null,"actions"), listNotes=bttn("已保存笔记",()=>list(false));
+    const listCandidates=bttn("记忆候选",()=>list(true));
+    nav.append(listNotes,listCandidates); $("fields").replaceChildren(nav,pane); dlg.showModal();
+    function begin(text) {
+      ui.after=null; $("submit").hidden=true; $("reject-plan").hidden=true; $("form-error").hidden=true;
+      const n=el("div",text,"memory-page"); pane.replaceChildren(n); return n;
+    }
+    const alive=n=>dlg.open && n.isConnected && ui.project===project;
+    async function list(candidates) {
+      if(ui.formPending)return;
+      listNotes.setAttribute("aria-pressed",String(!candidates));
+      listCandidates.setAttribute("aria-pressed",String(candidates));
+      const n=begin("正在读取…");
+      try {
+        const d=await api((candidates?"memory-candidates":"memory")+query);
+        if(!alive(n))return;
+        const rows=candidates ? d.candidates||[] : d.notes||[];
+        n.textContent=rows.length ? "" : candidates ? "当前没有记忆候选。" : "当前没有已索引的笔记。";
+        for(const r of rows){
+          const title=memoryCategory[r.category] || r.category || "笔记";
+          const status=memoryStatus[r.status] || r.status;
+          const row=el("article",null,"memory-row");
+          row.append(el("strong",title+" · "+status),el("p",r.source,"muted"));
+          const details=bttn(candidates?"核对候选":"查看笔记",()=>inspect(r.id,candidates));
+          details.dataset.memoryId=r.id; row.append(details); n.append(row);
+        }
+      } catch(e) { if(alive(n))n.textContent="项目记忆不可读："+e.message; }
+    }
+    async function inspect(id, candidate) {
+      if(ui.formPending)return;
+      const n=begin("正在读取…"), endpoint=candidate ? "memory-candidates" : "memory";
+      try {
+        const d=await api(endpoint+query+(candidate?"&candidate_id=":"&note_id=")+encodeURIComponent(id));
+        if(!alive(n))return;
+        const m=candidate?d.candidate:d.note;
+        if(!m || key(m.id)!==key(id))throw new Error("未返回这份笔记。");
+        n.replaceChildren(el("h3",memoryCategory[m.category]||m.category||"项目笔记"));
+        dataRow(n,"状态",memoryStatus[m.status]||m.status); dataRow(n,"来源",m.source);
+        dataRow(n,"候选状态",memoryStatus[m.proposed_status]||m.proposed_status);
+        dataRow(n,"基准版本",m.base_version); dataRow(n,"内容指纹",m.digest||m.version);
+        if (m.evidence?.length) block(n,"证据",m.evidence);
+        n.append(el("p",m.body,"plan-instruction"));
+        if (candidate && m.status==="pending" && m.digest) {
+          n.append(el("p",m.kind==="update" ? "发布此版本会替换匹配的当前笔记，并保留历史。"
+            : "发布会新增一份项目笔记，不会覆盖已有内容。","muted"));
+          ui.after={type:"memory-candidate-apply",project,candidateId:id,digest:m.digest};
+          $("submit").textContent="确认发布"; $("submit").className="primary"; $("submit").hidden=false;
+          $("reject-plan").textContent="驳回候选"; $("reject-plan").hidden=false;
+        } else if (candidate && m.status==="publishing") {
+          n.append(el("p","上次保存尚待核对，请先检查本机 Vault。此视图不会重复写入。","muted"));
+        }
+      } catch(e) { if(alive(n))n.textContent="笔记不可读："+e.message; }
+    }
+    await list(false);
   }
   async function projectHistory() {
     const project=ui.project, dlg=$("dialog");
     if(!project || ui.pending || dlg.open)return;
     const params="?project_id="+encodeURIComponent(project);
     $("dialog-title").textContent="项目时间线与用量"; $("dialog-help").textContent="各供应商的计数独立展示，不把缺失值视为零。";
-    $("fields").replaceChildren(); $("form-error").hidden=true; $("submit").hidden=true;
+    $("fields").replaceChildren(); $("form-error").hidden=true; $("submit").hidden=true; $("reject-plan").hidden=true;
     dlg.showModal();
     const list=el("ol"), more=bttn("读取下一页",()=>readPage()), note=el("p","正在读取…","muted");
     let cursor=0;
@@ -547,9 +770,10 @@
     } catch(err){if(current())note.textContent="用量暂不可读："+err.message;}
     if(current())await readPage();
   }
-  async function showForm(type) {
-    if(ui.pending||ui.formPending) return;
-    $("submit").hidden=false; ui.modalProject=ui.project; const task=ui.selected, t=ui.drawn?.taskBy.get(task);
+  async function showForm(type, priorPlanId = null) {
+    if(ui.pending||ui.formPending||$("dialog").open) return;
+    $("submit").hidden=false; $("reject-plan").hidden=true;
+    const task=ui.selected, t=ui.drawn?.taskBy.get(task);
     const descriptions={
       project:["新建项目","项目是任务图的根节点；创建项目不会调用模型。","创建项目"],
       task:["新建任务","先保存到项目导图，运行是一个单独的操作。","创建任务"],
@@ -557,12 +781,19 @@
       revise:["补充任务要求","将要求作为新指令版本保存，原记录可追溯。","保存新要求"],
       run:["运行任务","仅本次尝试使用下列设置。验证不通过时不应降级或自动付费。","开始执行"],
       cancel:["取消此任务？","已发生的外部动作不会自动撤销。","确认取消"],
-      verify:["记录人工验收","请写明核查过什么、证据位置，以及验证结果。","提交验收"]
+      verify:["记录人工验收", "写明所查证据与结果。通过验收可能解锁同一计划的后续无工具任务。", "提交验收"]
     };
     descriptions.role=[t?"新建临时角色":"新建固定角色",t?"仅该任务使用此角色。":"固定角色可重复指派，不会自动启动。","创建角色"];
     descriptions.assign=["指派项目角色","只变更当前任务，不为查看角色启动模型。","保存指派"];
     descriptions.priority=["任务优先级","修改任务的优先级数值，不会打断正在运行的尝试。","保存优先级"];
-    descriptions.bot=["向项目主 bot 提问","提交后会创建可跟踪的任务，并尝试通过已验证的订阅执行；不会自动付费。","发送并尝试执行"];
+    descriptions.bot=["让项目主 bot 拟计划", "使用已验证订阅生成草案，不调用本机工具或额外付费。", "生成计划"];
+    if (type==="bot" && priorPlanId) {
+      const prior=plans().find(p=>key(p.id)===priorPlanId && p.status==="approved");
+      if (!prior) { report("找不到可继续的已批准计划。请刷新后重试。",true); return; }
+      descriptions.bot=["继续这项计划", "仅参考该计划已验收的材料来拟草案，不继承此前的调度授权。", "生成后续计划"];
+    }
+    descriptions["bot-retry"]=["重试规划", "只重新获取原请求的计划，不运行任务。", "确认重试"];
+    descriptions["memory-candidate-stage"]=["提议项目记忆", "只暂存候选；需人工核对后才能发布。请勿录入密钥。", "保存候选"];
     descriptions.message=["项目留言","写入项目时间线，不向运行时发送任务或启动模型。","保存留言"];
     const [title,help,accept]=descriptions[type];
     $("fields").replaceChildren(); $("form-error").hidden=true; $("dialog-title").textContent=title;
@@ -594,17 +825,30 @@
           value:t.role_id || ""});
       } catch(e){report(e.message,true);return;}
     }
-    else if(type==="message"||type==="bot") field("text",type==="bot"?"问题或任务":"留言","textarea",{required:true,max:16000});
+    else if(type==="message"||type==="bot") {
+      field("text",type==="bot"?"目标、约束与期望产物":"留言","textarea",{required:true,max:16000});
+      if (type==="bot") {
+        const label=el("label",null,"direct-choice"), checkbox=el("input");
+        checkbox.type="checkbox"; checkbox.name="direct"; checkbox.id="f-direct";
+        label.append(checkbox,el("span","展示计划后自动调度无工具任务")); $("fields").append(label,
+          el("p","默认待审。即使勾选，也不会自动执行手动任务或验收产物。","muted"));
+      }
+    }
     else if(type==="revise") field("instruction","新要求","textarea",{required:true,max:16000});
     else if(type==="verify") field("evidence","验收证据","textarea",{required:true,max:8000});
+    else if(type==="memory-candidate-stage") {
+      field("category","类别","select",{options:Object.entries(memoryCategory),value:"evidence"});
+      field("text","已核查的内容与适用范围","textarea",{required:true,max:16000});
+    }
     else if(type==="run") runForm(t);
-    ui.after={type,task,project:ui.project,revision:t?.revision,version:t?.version,requestId:crypto.randomUUID()};
+    ui.after={type,task,project:ui.project,revision:t?.revision,version:t?.version,
+      requestId:crypto.randomUUID(),priorPlanId};
     $("dialog").showModal(); ($("fields").querySelector("input,textarea,select")||$("dismiss")).focus();
   }
-  async function submitForm(e) {
+  async function submitForm(e, decision = "approved") {
     e.preventDefault();
     if(ui.formPending||ui.pending || !ui.after) return;
-    const {type,task,project,revision,version,requestId}=ui.after;
+    const {type,task,project,revision,version,requestId,planId,digest,candidateId,priorPlanId}=ui.after;
     if(project!==ui.project) { $("dialog").close(); report("项目已切换，请在目标项目重新打开操作。",true); return; }
     const values=Object.fromEntries([...new FormData($("form"))].map(([k,v])=>[k,String(v).trim()]));
     const missing=[...$("fields").querySelectorAll("[required]")].find(x=>!values[x.name]);
@@ -615,7 +859,14 @@
       if(type==="project") res=await api("projects",values);
       if(type==="task") res=await api("tasks",{...values,project_id:project,parent_id:values.parent_id||null,role:values.role||null});
       if(type==="message") res=await api(type,{...values,project_id:project});
-      if(type==="bot") res=await api(type,{...values,project_id:project,request_id:requestId});
+      if(type==="bot") res=await api(type,{text:values.text,project_id:project,
+        direct:values.direct==="on",request_id:requestId,...(priorPlanId?{prior_plan_id:priorPlanId}:{})});
+      if(type==="bot-retry") { ui.direct=null; res=await api(type,{task_id:task}); }
+      if(type==="plan-review") res=await api(type,{project_id:project,plan_id:planId,decision,revision,digest});
+      if(type==="plan-dispatch") res=await api(type,{project_id:project,plan_id:planId});
+      if(type==="memory-candidate-stage") res=await api(type,{...values,project_id:project,task_id:task});
+      if(type==="memory-candidate-apply") res=await api(decision==="rejected"?"memory-candidate-reject":type,
+        {project_id:project,candidate_id:candidateId,expected_digest:digest,reviewer:"本机操作者"});
       if(type==="role") res=await api("roles",{...values,project_id:project,
         kind:task?"temporary":"fixed",task_id:task||null});
       if(type==="priority") res=await api("priority",{task_id:task,priority:Number(values.priority),version});
@@ -625,13 +876,28 @@
       if(type==="verify") res=await api(type,{...values,task_id:task,revision});
       if(type==="cancel") res=await api("control",{task_id:task,action:"cancel"});
       $("dialog").close(); ui.after=null;
-      report((type==="run"||type==="bot")? (res?.reason || "已提交执行请求，请以任务状态和证据为准。")
-        : type==="cancel"?"已提交取消请求。":"已保存。");
+      let notice="已保存。";
+      if(type==="run") notice=res?.reason||"已提交执行请求，请以任务状态和证据为准。";
+      if(type==="bot"||type==="bot-retry") notice=res?.reason||"已提交规划请求，草案会显示在项目根节点。";
+      if(type==="cancel") notice="已提交取消请求。";
+      if(type==="plan-review") notice=decision==="rejected"?"计划已驳回，未分派任何任务。"
+        : dispatchNote(res,"计划已批准");
+      if(type==="plan-dispatch") notice=dispatchNote(res,"已检查可调度任务");
+      if(type==="memory-candidate-stage") notice="已暂存，请在项目记忆中核查并决定是否发布。";
+      if(type==="memory-candidate-apply") notice=decision==="rejected"?"已停止审阅此候选。"
+        : res?.note?"已发布到当前项目的 Obsidian 目录。":"已保存审阅结果，请查看项目记忆。";
+      report(notice);
       if(type==="project") await loadProjects(key(res?.project?.id??res?.id) || undefined);
       else {
-        if(type==="task"||type==="bot") ui.selected=key(res?.task?.id??res?.id);
+        if(type==="task") ui.selected=key(res?.task?.id??res?.id);
+        if(type==="bot") {
+          ui.selected=ROOT;
+          const origin=key(res?.task?.id);
+          ui.direct=values.direct==="on" && origin ? {project,task:origin,sent:false,scrolled:false} : null;
+        }
+        if(type==="bot-retry") ui.selected=ROOT;
         await loadBoard();
-        if((type==="task"||type==="bot") && ui.selected) reveal(ui.selected);
+        if(type==="task" && ui.selected) reveal(ui.selected);
       }
     } catch(err) {
       $("form-error").textContent=err.message+" 请先刷新确认状态，不会自动重试。"; $("form-error").hidden=false;
@@ -649,9 +915,13 @@
     render();
   }
   $("form").addEventListener("submit",submitForm);
+  $("reject-plan").onclick=e=>{
+    if(["plan-review","memory-candidate-apply"].includes(ui.after?.type))submitForm(e,"rejected");
+  };
   $("dialog").addEventListener("cancel",e=>{if(ui.formPending)e.preventDefault();});
   $("dialog").addEventListener("close",()=>{if (!$("dialog").open) ui.after=null;});
   $("dismiss").onclick=()=>{if(!ui.formPending)$("dialog").close();};
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden && ui.direct && !ui.direct.sent)render();});
   $("notice-close").onclick=()=>{$("notice").hidden=true;};
   $("add-project").onclick=()=>showForm("project"); $("add-task").onclick=()=>showForm("task");
   $("refresh").onclick=()=>loadProjects(); $("project").onchange=e=>switchProject(e.target.value);
@@ -712,6 +982,6 @@
     {passive:false});
   new ResizeObserver(()=>viewbox()).observe($("map-wrap"));
   matchMedia("(max-width:660px)").addEventListener("change",e=>{if(!ui.viewUserSet){ui.list=e.matches;render();}});
-  setInterval(()=>{if(!document.hidden && !$("dialog").open && !ui.pending && !gesture)loadBoard();},9000);
+  setInterval(()=>{if(!document.hidden && !$("dialog").open && !ui.pending && !ui.formPending && !gesture)loadBoard();},9000);
   Promise.all([loadProjects(),capabilities()]);
 })();

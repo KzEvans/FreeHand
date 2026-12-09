@@ -1,14 +1,17 @@
 """Durable state for the opt-in Hybrid control plane. Never launches a model or executes an event."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
+from graphlib import CycleError, TopologicalSorter
+from pathlib import Path, PurePosixPath
 
 
 class StateError(ValueError):
@@ -25,6 +28,10 @@ IMPORTANT = frozenset(("artifact", "finished", "error", "cancelled", "blocked", 
                        "checkpoint"))
 EVENTS = IMPORTANT | {"started", "progress", "output", "tool", "usage", "session", "diagnostic"}
 RESERVED = frozenset(("instruction", "status", "verified", "checkpoint"))
+PLAN_LIMIT = 32
+PLAN_SIZE = 128 * 1024
+PLAN_STATUSES = ("pending", "approved", "rejected")
+_NODE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, created TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks (
@@ -85,6 +92,22 @@ CREATE TABLE IF NOT EXISTS actions (
     description TEXT NOT NULL, state TEXT NOT NULL, evidence TEXT NOT NULL, updated TEXT NOT NULL,
     PRIMARY KEY(task_id,action_id)
 );
+CREATE TABLE IF NOT EXISTS plans (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects, origin_task_id TEXT REFERENCES tasks,
+    workspace TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected')),
+    revision INTEGER NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL, review_note TEXT, reviewed TEXT,
+    direct INTEGER NOT NULL CHECK(direct IN (0,1))
+);
+CREATE INDEX IF NOT EXISTS plans_by_project ON plans(project_id,created);
+CREATE TABLE IF NOT EXISTS plan_revisions (
+    plan_id TEXT NOT NULL REFERENCES plans, revision INTEGER NOT NULL, digest TEXT NOT NULL, body TEXT NOT NULL,
+    created TEXT NOT NULL, PRIMARY KEY(plan_id,revision)
+);
+CREATE TABLE IF NOT EXISTS plan_tasks (
+    plan_id TEXT NOT NULL, revision INTEGER NOT NULL, node_id TEXT NOT NULL,
+    task_id TEXT NOT NULL UNIQUE REFERENCES tasks,
+    PRIMARY KEY(plan_id,node_id), FOREIGN KEY(plan_id,revision) REFERENCES plan_revisions(plan_id,revision)
+);
 """
 
 
@@ -132,6 +155,78 @@ def _decode(row, field="payload"):
     data = dict(row)
     data[field] = json.loads(data[field])
     return data
+
+
+def _node_id(value):
+    if not isinstance(value, str) or not _NODE_ID.fullmatch(value):
+        raise StateError("Invalid plan node ID")
+    return value
+
+
+def _workspace(value):
+    # Path resolution remains the launcher's job; approval covers the specified relative path only.
+    _text(value, "plan workspace", 1024)
+    path = PurePosixPath(value)
+    if path.is_absolute() or ".." in path.parts or str(path) != value or "\\" in value:
+        raise StateError("Plan workspace must be a normalized relative path")
+    return value
+
+
+def _ordered_nodes(graph, label):
+    try:
+        return tuple(TopologicalSorter(graph).static_order())
+    except CycleError:
+        raise StateError(f"Cyclic plan {label}") from None
+
+
+def _plan_nodes(nodes):
+    if not isinstance(nodes, list) or not 1 <= len(nodes) <= PLAN_LIMIT:
+        raise StateError(f"A plan must have 1–{PLAN_LIMIT} nodes")
+    allowed = {"id", "title", "instruction", "role_id", "priority", "parent_id", "depends_on", "mode"}
+    normalized = {}
+    for raw in nodes:
+        if not isinstance(raw, dict) or not raw.keys() <= allowed:
+            raise StateError("A plan node contains an unknown field")
+        key = _node_id(raw.get("id"))
+        if key in normalized:
+            raise StateError("Duplicate plan node ID")
+        title = _text(raw.get("title"), "plan node title", 500)
+        instruction = raw.get("instruction", "")
+        if instruction != "":
+            _text(instruction, "plan node instruction", 8000)
+        role = raw.get("role_id")
+        if role is not None:
+            _key(role, "plan node role")
+        priority = _int(raw.get("priority", 0), "plan node priority")
+        if priority > 1000:
+            raise StateError("Plan node priority must be between 0 and 1000")
+        parent = raw.get("parent_id")
+        if parent is not None:
+            _node_id(parent)
+        deps = raw.get("depends_on", [])
+        if not isinstance(deps, list) or len(deps) > PLAN_LIMIT:
+            raise StateError("Invalid plan dependencies")
+        deps = sorted(_node_id(d) for d in deps)
+        if len(set(deps)) != len(deps):
+            raise StateError("Duplicate plan dependency")
+        mode = raw.get("mode", "text")
+        if mode not in ("text", "manual"):
+            raise StateError("Plan node mode must be text or manual")
+        normalized[key] = dict(id=key, title=title, instruction=instruction, role_id=role, priority=priority,
+                               parent_id=parent, depends_on=deps, mode=mode)
+    hierarchy = {}
+    dependencies = {}
+    for key, node in normalized.items():
+        parent = node["parent_id"]
+        deps = node["depends_on"]
+        if parent is not None and parent not in normalized or any(d not in normalized for d in deps):
+            raise StateError("Plan edge references an unknown node")
+        hierarchy[key] = () if parent is None else (parent,)
+        dependencies[key] = deps
+    # Containment does not create an execution dependency, and the two graphs need separate cycle checks.
+    _ordered_nodes(hierarchy, "hierarchy")
+    _ordered_nodes(dependencies, "dependencies")
+    return list(normalized.values())
 
 
 class Store:
@@ -239,7 +334,9 @@ class Store:
         with self._tx() as db:
             task = self._one(db, "tasks", task_id)
             row = db.execute("SELECT role_id FROM role_bindings WHERE task_id=?", (task_id,)).fetchone()
-            return {**task, "role_id": row["role_id"] if row else None}
+            link = db.execute("SELECT plan_id,node_id FROM plan_tasks WHERE task_id=?", (task_id,)).fetchone()
+            return {**task, "role_id": row["role_id"] if row else None, "plan_id": link["plan_id"] if link else None,
+                    "plan_node_id": link["node_id"] if link else None}
 
     def add_dependency(self, task_id, depends_on):
         with self._tx(True) as db:
@@ -259,7 +356,9 @@ class Store:
     def board(self, project_id):
         with self._tx() as db:
             project = self._one(db, "projects", project_id)
-            tasks = _rows(db.execute("SELECT t.*,b.role_id FROM tasks t LEFT JOIN role_bindings b ON b.task_id=t.id "
+            tasks = _rows(db.execute("SELECT t.*,b.role_id,p.plan_id,p.node_id AS plan_node_id FROM tasks t "
+                                     "LEFT JOIN role_bindings b ON b.task_id=t.id "
+                                     "LEFT JOIN plan_tasks p ON p.task_id=t.id "
                                      "WHERE t.project_id=? ORDER BY t.created,t.id", (project_id,)))
             dependencies = _rows(db.execute("SELECT d.* FROM deps d JOIN tasks t ON t.id=d.task_id "
                                            "WHERE t.project_id=? ORDER BY d.task_id,d.depends_on", (project_id,)))
@@ -347,7 +446,7 @@ class Store:
         db.execute("UPDATE attempts SET session_id=? WHERE id=?", (sid, attempt["id"]))
 
     def start_attempt(self, task_id, runtime, *, model=None, account=None, session_id=None, phase="work",
-                      attempt_id=None):
+                      attempt_id=None, expected_plan=None):
         rid = _uid(attempt_id)
         _key(runtime, "runtime")
         _key(phase, "phase")
@@ -356,6 +455,8 @@ class Store:
                 _key(val, label)
         with self._tx(True) as db:
             task = self._one(db, "tasks", task_id)
+            if phase == "plan-worker" or expected_plan is not None:
+                self._expect_task_plan(db, task, expected_plan, text_only=phase == "plan-worker")
             old = db.execute("SELECT * FROM attempts WHERE id=?", (rid,)).fetchone()
             if old:
                 if any(old[key] != value for key, value in (("task_id", task_id), ("runtime", runtime),
@@ -499,7 +600,7 @@ class Store:
                                important=(apply and kind in IMPORTANT) or kind in {"error", "action_unknown"})
             return {"cursor": cursor, "applied": apply, "duplicate": False}
 
-    def verify(self, task_id, evidence, *, expected_revision=None):
+    def verify(self, task_id, evidence, *, expected_revision=None, expected_plan=None):
         if isinstance(evidence, str):
             evidence = {"reference": _text(evidence, "evidence")}
         if not isinstance(evidence, dict) or not evidence or not any(evidence.values()):
@@ -508,6 +609,8 @@ class Store:
             task = self._one(db, "tasks", task_id)
             if expected_revision is not None and expected_revision != task["revision"]:
                 raise StateError("Stale verification")
+            if expected_plan is not None:
+                self._expect_task_plan(db, task, expected_plan)
             if task["status"] != "partial" or self._unsettled(db, task_id):
                 raise StateError("Current work is not ready for verification")
             self._log(db, task["project_id"], task_id, None, _uid(), "verified", evidence)
@@ -629,7 +732,21 @@ class Store:
                                        "ORDER BY updated,task_id,action_id"))
             return {"attempts": live, "actions": actions}
 
-    def prepare_context(self, attempt_id, *, identity="", limit=50):
+    @staticmethod
+    def _inherited_cursor(db, run):
+        if run["epoch"] != 0 or not all(run[k] for k in ("account", "model", "session_id")):
+            return None
+        # Only the most recent matching attempt is eligible. An unacknowledged resend cannot inherit an older cursor.
+        prior = db.execute(
+            "SELECT a.status,i.cursor FROM attempts a LEFT JOIN injections i ON i.attempt_id=a.id AND i.epoch=a.epoch "
+            "WHERE a.task_id=? AND a.runtime=? AND a.account=? AND a.model=? AND a.session_id=? AND a.phase=? "
+            "AND a.revision=? AND a.rowid<(SELECT rowid FROM attempts WHERE id=?) ORDER BY a.rowid DESC LIMIT 1",
+            (run["task_id"], run["runtime"], run["account"], run["model"], run["session_id"], run["phase"],
+             run["revision"], run["id"]),
+        ).fetchone()
+        return prior["cursor"] if prior is not None and prior["status"] == "partial" else None
+
+    def prepare_context(self, attempt_id, *, identity="", limit=50, inherit=False):
         """Build a scoped proposal for the next prompt; acknowledgment happens only after confirmed consumption.
 
         Reading the same proposal is harmless. The coordinator serializes backend sends per explicit session;
@@ -645,11 +762,14 @@ class Store:
             previous = db.execute("SELECT cursor FROM injections WHERE attempt_id=? AND epoch=?",
                                   (attempt_id, run["epoch"])).fetchone()
             first = previous is None
+            inherited = self._inherited_cursor(db, run) if inherit and first else None
             cp = db.execute("SELECT * FROM checkpoints WHERE task_id=? ORDER BY rowid DESC LIMIT 1",
                             (task["id"],)).fetchone()
             # A stale checkpoint remains a located historical source, not authoritative new instructions.
             valid_cp = cp is not None and cp["revision"] == task["revision"]
             start = (cp["cursor"] if valid_cp else 0) if first else previous["cursor"]
+            if inherited is not None:
+                start = inherited
             selected = list(db.execute("SELECT * FROM events WHERE task_id=? AND cursor>? AND important=1 "
                                        "AND (applied=1 OR kind='action_unknown') ORDER BY cursor LIMIT ?",
                                        (task["id"], start, limit + 1)))
@@ -663,8 +783,9 @@ class Store:
             end = selected[min(limit, len(selected))-1]["cursor"] if selected else start
             out = {"attempt_id": attempt_id, "epoch": run["epoch"], "revision": task["revision"],
                    "base_cursor": None if first else start, "cursor": end, "events": events,
-                   "has_more": len(selected) > limit, "session_id": run["session_id"]}
-            if first:
+                   "has_more": len(selected) > limit, "session_id": run["session_id"],
+                   "inherited": inherited is not None}
+            if first and inherited is None:
                 out["baseline"] = {"identity": identity, "project_id": task["project_id"], "task_id": task["id"],
                                    "title": task["title"], "instruction": task["instruction"],
                                    "checkpoint": _decode(cp, "state") if valid_cp else None,
@@ -852,3 +973,238 @@ class Store:
                 self._update_task(db, task["id"], target)
             self._log(db, task["project_id"], task["id"], attempt_id, key, "decision", payload)
             return self._one(db, "attempts", attempt_id)
+
+    @staticmethod
+    def _origin(db, project_id, origin_task_id):
+        if origin_task_id is None:
+            return None
+        _key(origin_task_id, "plan origin")
+        origin = db.execute("SELECT revision,status FROM tasks WHERE id=? AND project_id=?",
+                            (origin_task_id, project_id)).fetchone()
+        if origin is None or origin["status"] in {"cancel_requested", "cancelled"}:
+            raise StateError("Plan origin is outside this project or was cancelled")
+        return origin["revision"]
+
+    @staticmethod
+    def _plan_roles(db, project_id, nodes):
+        refs = sorted({n["role_id"] for n in nodes if n["role_id"] is not None})
+        roles = {}
+        for ref in refs:
+            role = db.execute("SELECT id,name,version FROM roles WHERE id=? AND project_id=? "
+                              "AND kind='fixed' AND task_id IS NULL AND archived=0", (ref, project_id)).fetchone()
+            if role is None:
+                raise StateError("Plan role is not an active fixed role in this project")
+            roles[ref] = dict(role)
+        return roles
+
+    @staticmethod
+    def _save_plan_revision(db, plan, title, nodes, roles, origin_revision, revision, now):
+        body = {"title": title, "nodes": nodes, "role_versions": {k: v["version"] for k, v in roles.items()},
+                "origin_revision": origin_revision}
+        encoded = _pack(body)
+        if len(encoded.encode("utf-8")) > PLAN_SIZE:
+            raise StateError("Plan exceeds the bounded review size")
+        fingerprint = {"id": plan["id"], "project_id": plan["project_id"], "origin_task_id": plan["origin_task_id"],
+                       "workspace": plan["workspace"], "direct": bool(plan["direct"]), "revision": revision, **body}
+        digest = hashlib.sha256(_pack(fingerprint).encode("utf-8")).hexdigest()
+        db.execute("INSERT INTO plan_revisions VALUES(?,?,?,?,?)", (plan["id"], revision, digest, encoded, now))
+        return digest
+
+    def _plan(self, db, plan_id, revision=None):
+        root = self._one(db, "plans", plan_id)
+        current = root["revision"]
+        version = current if revision is None else _int(revision, "plan revision")
+        doc = db.execute("SELECT * FROM plan_revisions WHERE plan_id=? AND revision=?", (plan_id, version)).fetchone()
+        if doc is None:
+            raise KeyError("Unknown plan revision")
+        task_ids = {r["node_id"]: r["task_id"] for r in db.execute(
+            "SELECT node_id,task_id FROM plan_tasks WHERE plan_id=? AND revision=? ORDER BY node_id", (plan_id, version)
+        )}
+        result = {**root, **json.loads(doc["body"]), "revision": version, "digest": doc["digest"],
+                  "revision_created": doc["created"], "task_ids": task_ids,
+                  "dispatch_options": {"workspace": root["workspace"], "direct": bool(root["direct"])}}
+        if version != current:
+            result.update(status="superseded", review_note=None, reviewed=None)
+        return result
+
+    def _log_plan(self, db, plan):
+        self._log(db, plan["project_id"], plan["origin_task_id"], None, _uid(), "decision", {
+            "plan_id": plan["id"], "title": plan["title"], "status": plan["status"],
+            "revision": plan["revision"], "digest": plan["digest"], "task_ids": plan["task_ids"],
+        })
+
+    def create_plan(self, project_id, title, nodes, *, plan_id=None, origin_task_id=None,
+                    dispatch_options=None, expected_origin_revision=None):
+        """Save an inert, bounded proposal. Its roles and source revision are part of the review digest."""
+        pid, title, nodes = _uid(plan_id), _text(title, "plan title", 500), _plan_nodes(nodes)
+        options = {} if dispatch_options is None else dispatch_options
+        if not isinstance(options, dict) or options.keys() - {"workspace", "direct"}:
+            raise StateError("Unknown plan dispatch option")
+        workspace = _workspace(options.get("workspace", "."))
+        direct = options.get("direct", False)
+        if type(direct) is not bool:
+            raise StateError("Direct after display must be explicitly boolean")
+        if expected_origin_revision is not None:
+            _int(expected_origin_revision, "origin revision")
+        with self._tx(True) as db:
+            self._one(db, "projects", project_id)
+            if db.execute("SELECT 1 FROM plans WHERE id=?", (pid,)).fetchone():
+                first = self._plan(db, pid, 1)
+                identity = (first["project_id"], first["origin_task_id"], first["workspace"], bool(first["direct"]))
+                if (identity != (project_id, origin_task_id, workspace, direct) or first["title"] != title
+                        or first["nodes"] != nodes or (expected_origin_revision is not None
+                                                     and expected_origin_revision != first["origin_revision"])):
+                    raise StateError("Plan ID already assigned to another proposal")
+                return self._plan(db, pid)
+            origin = self._origin(db, project_id, origin_task_id)
+            if expected_origin_revision is not None and expected_origin_revision != origin:
+                raise StateError("Origin task revision changed before proposal")
+            roles = self._plan_roles(db, project_id, nodes)
+            now = _now()
+            db.execute("INSERT INTO plans VALUES(?,?,?,?,'pending',1,?,?,NULL,NULL,?)",
+                       (pid, project_id, origin_task_id, workspace, now, now, int(direct)))
+            root = self._one(db, "plans", pid)
+            self._save_plan_revision(db, root, title, nodes, roles, origin, 1, now)
+            plan = self._plan(db, pid)
+            self._log_plan(db, plan)
+            return plan
+
+    def get_plan(self, plan_id, *, revision=None):
+        with self._tx() as db:
+            return self._plan(db, plan_id, revision)
+
+    def list_plans(self, project_id, *, status=None, limit=50):
+        if status is not None and status not in PLAN_STATUSES:
+            raise StateError("Invalid plan status")
+        if not 1 <= _int(limit, "plan list limit") <= 100:
+            raise StateError("Plan list limit must be between 1 and 100")
+        with self._tx() as db:
+            self._one(db, "projects", project_id)
+            args = (project_id, limit) if status is None else (project_id, status, limit)
+            query = "SELECT id FROM plans WHERE project_id=?" + ("" if status is None else " AND status=?")
+            selected = db.execute(query + " ORDER BY updated DESC,id LIMIT ?", args).fetchall()
+            return [self._plan(db, row["id"]) for row in selected]
+
+    @staticmethod
+    def _expect_plan(plan, revision, digest):
+        if plan["revision"] != _int(revision, "plan revision") or plan["digest"] != digest:
+            raise StateError("Plan changed; review the latest revision and digest")
+
+    def revise_plan(self, plan_id, title, nodes, *, expected_revision, expected_digest):
+        title, nodes = _text(title, "plan title", 500), _plan_nodes(nodes)
+        with self._tx(True) as db:
+            plan = self._plan(db, plan_id)
+            self._expect_plan(plan, expected_revision, expected_digest)
+            if plan["status"] != "pending":
+                raise StateError("Reviewed plans are immutable")
+            project = plan["project_id"]
+            origin = self._origin(db, project, plan["origin_task_id"])
+            roles = self._plan_roles(db, project, nodes)
+            versions = {k: v["version"] for k, v in roles.items()}
+            if (title, nodes, versions, origin) == (plan["title"], plan["nodes"], plan["role_versions"],
+                                                   plan["origin_revision"]):
+                return plan
+            version, now = plan["revision"] + 1, _now()
+            self._save_plan_revision(db, plan, title, nodes, roles, origin, version, now)
+            db.execute("UPDATE plans SET revision=?,updated=? WHERE id=?", (version, now, plan_id))
+            plan = self._plan(db, plan_id)
+            self._log_plan(db, plan)
+            return plan
+
+    def _materialize_plan(self, db, plan, roles, now):
+        nodes = {node["id"]: node for node in plan["nodes"]}
+        ancestry = {nid: (n["parent_id"],) if n["parent_id"] is not None else () for nid, n in nodes.items()}
+        ids = {nid: _uid() for nid in nodes}
+        for nid in _ordered_nodes(ancestry, "hierarchy"):
+            node = nodes[nid]
+            rid, tid = node["role_id"], ids[nid]
+            label = roles[rid]["name"] if rid is not None else None
+            db.execute(
+                "INSERT INTO tasks(id,project_id,parent_id,title,role,status,priority,instruction,created,updated) "
+                "VALUES(?,?,?,?,?,'queued',?,?,?,?)",
+                (tid, plan["project_id"], ids.get(node["parent_id"]), node["title"], label,
+                 node["priority"], node["instruction"], now, now),
+            )
+            if rid is not None:
+                db.execute("INSERT INTO role_bindings VALUES(?,?)", (tid, rid))
+            db.execute("INSERT INTO plan_tasks VALUES(?,?,?,?)", (plan["id"], plan["revision"], nid, tid))
+            self._log(db, plan["project_id"], tid, None, _uid(), "status",
+                      {"status": "queued", "plan_id": plan["id"], "node_id": nid, "mode": node["mode"]})
+        db.executemany("INSERT INTO deps VALUES(?,?)",
+                       ((ids[nid], ids[dep]) for nid, node in nodes.items() for dep in node["depends_on"]))
+
+    def review_plan(self, plan_id, decision, *, expected_revision, expected_digest, note=""):
+        """Record exactly one decision, materializing approved task nodes and edges in the same transaction."""
+        if decision not in ("approved", "rejected"):
+            raise StateError("Review must be approved or rejected")
+        if note != "":
+            _text(note, "plan review note", 2048)
+        with self._tx(True) as db:
+            plan = self._plan(db, plan_id)
+            self._expect_plan(plan, expected_revision, expected_digest)
+            if plan["status"] != "pending":
+                if plan["status"] == decision and plan["review_note"] == note:
+                    return plan
+                raise StateError("Plan has already been reviewed")
+            now = _now()
+            if decision == "approved":
+                project = plan["project_id"]
+                if self._origin(db, project, plan["origin_task_id"]) != plan["origin_revision"]:
+                    raise StateError("Origin task changed; review a new plan revision")
+                roles = self._plan_roles(db, project, plan["nodes"])
+                if {k: r["version"] for k, r in roles.items()} != plan["role_versions"]:
+                    raise StateError("A plan role changed; review a new plan revision")
+                self._materialize_plan(db, plan, roles, now)
+            db.execute("UPDATE plans SET status=?,review_note=?,reviewed=?,updated=? WHERE id=?",
+                       (decision, note, now, now, plan_id))
+            plan = self._plan(db, plan_id)
+            self._log_plan(db, plan)
+            return plan
+
+    def _plan_for_task(self, db, task):
+        tid = task["id"]
+        link = db.execute("SELECT * FROM plan_tasks WHERE task_id=?", (tid,)).fetchone()
+        if link is None:
+            return None
+        plan = self._plan(db, link["plan_id"], link["revision"])
+        node = next(node for node in plan["nodes"] if node["id"] == link["node_id"])
+        role = db.execute("SELECT r.id,r.version,r.archived,r.kind,r.project_id FROM role_bindings b "
+                          "JOIN roles r ON r.id=b.role_id WHERE b.task_id=?", (tid,)).fetchone()
+        rid = node["role_id"]
+        expected_version = plan["role_versions"].get(rid)
+        actual = set(r[0] for r in db.execute("SELECT depends_on FROM deps WHERE task_id=?", (tid,)))
+        expected = {plan["task_ids"][dep] for dep in node["depends_on"]}
+        try:
+            origin_current = self._origin(db, plan["project_id"], plan["origin_task_id"]) == plan["origin_revision"]
+        except StateError:
+            origin_current = False
+        role_current = (role is None) if rid is None else (
+            role is not None and not role["archived"] and
+            (role["id"], role["version"], role["kind"], role["project_id"]) ==
+            (rid, expected_version, "fixed", task["project_id"])
+        )
+        matches = (plan["status"] == "approved" and origin_current and role_current and expected == actual
+                   and task["project_id"] == plan["project_id"] and task["revision"] == 1
+                   and task["title"] == node["title"] and task["instruction"] == node["instruction"]
+                   and task["parent_id"] == plan["task_ids"].get(node["parent_id"]))
+        return {"task_id": tid, "plan_id": plan["id"], "project_id": plan["project_id"],
+                "node_id": node["id"], "node": node, "revision": plan["revision"], "digest": plan["digest"],
+                "origin_task_id": plan["origin_task_id"], "origin_revision": plan["origin_revision"],
+                "role_version": expected_version, "matches": matches, "workspace": plan["workspace"],
+                "dispatch_options": plan["dispatch_options"]}
+
+    def get_plan_for_task(self, task_id):
+        """Return exact approval scope, not permission for commands, tools, or other external effects."""
+        with self._tx() as db:
+            return self._plan_for_task(db, self._one(db, "tasks", task_id))
+
+    def _expect_task_plan(self, db, task, expected, *, text_only=False):
+        scope = self._plan_for_task(db, task)
+        if (not isinstance(expected, dict) or scope is None or scope != expected or not scope["matches"]
+                or text_only and scope["node"]["mode"] != "text"):
+            raise StateError("Task does not match an approved current plan task")
+        rows = db.execute("SELECT t.* FROM deps d JOIN tasks t ON t.id=d.depends_on WHERE d.task_id=?", (task["id"],))
+        for row in rows:
+            dependency = self._plan_for_task(db, dict(row))
+            if dependency is None or not dependency["matches"]:
+                raise StateError("A dependency no longer matches this plan")

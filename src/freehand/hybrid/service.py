@@ -12,6 +12,9 @@ import threading
 import uuid
 from pathlib import Path
 
+from freehand.hybrid.planner import (
+    append_context, decode_proposal, init_bot_requests, prior_task_state, proposal_prompt, save_bot_request, worker_prompt,
+)
 from freehand.hybrid.state import Store
 
 RUNTIMES = {
@@ -104,13 +107,14 @@ class Service:
         self.database = database
         self.config_path = config_path
         self.lock = threading.RLock()
+        self.closing = False
         self.active: dict[str, tuple[threading.Event, threading.Thread]] = {}
         self.database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         for path in (database, database.with_name("policy.sqlite3")):
             fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             os.close(fd)
-        with Store(database):
-            pass
+        with Store(database) as store:
+            init_bot_requests(store)
 
     def busy(self) -> bool:
         with self.lock:
@@ -118,6 +122,7 @@ class Service:
 
     def close(self) -> None:
         with self.lock:
+            self.closing = True
             active = list(self.active.values())
             for stop, _ in active:
                 stop.set()
@@ -134,6 +139,9 @@ class Service:
         value = json.loads(raw)
         if not isinstance(value, dict) or not isinstance(value.get("runtimes", {}), dict):
             raise ValueError("Invalid Hybrid local configuration.")
+        workers = value.get("max_plan_workers", 1)
+        if type(workers) is not int or not 1 <= workers <= 3:
+            raise ValueError("max_plan_workers must be an integer from 1 to 3.")
         return value
 
     def _workdir(self, data: dict) -> Path:
@@ -180,7 +188,13 @@ class Service:
                 board = store.board(project_id)
                 cursor = store.timeline_tail(project_id, limit=100)
                 board["timeline"] = cursor
+                board["plans"] = store.list_plans(project_id)
                 return board
+            if name == "memory-candidates":
+                vault, project = self._vault_project(store, query)
+                if query.get("candidate_id"):
+                    return {"candidate": vault.read_candidate(project, field(query, "candidate_id", size=64))}
+                return {"candidates": vault.list_candidates(project)}
             if name in {"memory", "memory-history"}:
                 vault, project = self._vault_project(store, query)
                 if name == "memory-history":
@@ -218,6 +232,8 @@ class Service:
         with self.lock, Store(self.database) as store:
             if name in {"memory-create", "memory-update", "memory-rollback"}:
                 return self._memory_write(store, name, data)
+            if name.startswith("memory-candidate-"):
+                return self._memory_candidate(store, name, data)
             if name == "projects":
                 return {"project": store.create_project(field(data, "name", size=200))}
             if name == "roles":
@@ -232,19 +248,31 @@ class Service:
                 project = field(data, "project_id", size=180)
                 message = field(data, "text")
                 title = " ".join(message.split())[:180]
+                workspace = str(self._workdir(data).relative_to(self.root))
+                runtime = field(data, "runtime", "claude", 20)
+                if runtime != "claude":
+                    raise ValueError("This workbench only supports tool-free planning on Claude Code.")
+                if data.get("fast") not in (None, False) or type(data.get("direct", False)) is not bool:
+                    raise ValueError("Invalid planning preferences; paid Fast is disabled.")
                 request_id = _request_id(data)
-                task = store.create_task(project, title, role="主 bot", task_id="bot-" + request_id)
-                recorded = store.timeline(project, task_id=task["id"], limit=3, important_only=True)
-                messages = [event["payload"].get("text") for event in recorded if event["kind"] == "user"]
-                if not messages:
-                    store.post_message(project, "user", message, task_id=task["id"])
-                elif messages != [message]:
-                    raise ValueError("Request ID already used with a different message.")
-                opts = {key: data[key] for key in ("workspace", "runtime", "model", "effort") if key in data}
-                opts["request_id"] = request_id
-                opts["instruction"] = message
-                opts["activity"] = "bot"
-                return {"task": task, **self._launch(store, task["id"], opts)}
+                task_id = "bot-" + request_id
+                opts = {"workspace": workspace, "runtime": runtime, "instruction": message,
+                        "direct": data.get("direct", False), "model": field(data, "model", "", 180),
+                        "effort": field(data, "effort", "", 32),
+                        "prior_plan_id": field(data, "prior_plan_id", "", 180)}
+                saved = save_bot_request(store, task_id)
+                prior = saved["prior"] if saved else prior_task_state(store, project, opts["prior_plan_id"])
+                task = store.create_task(project, title, role="主 bot", task_id=task_id)
+                opts = dict(save_bot_request(store, task_id, dict(opts, prior=prior)), request_id=request_id)
+                recorded = store.timeline(project, task_id=task_id, limit=3, important_only=True)
+                if not any(event["kind"] == "user" for event in recorded):
+                    store.post_message(project, "user", message, task_id=task_id)
+                current = store.get_task(task["id"])
+                if current["status"] != "queued" or store.attempts(current["id"]):
+                    return {"task": current, "status": current["status"], "replayed": True}
+                return {"task": current, **self._launch(store, current["id"], opts, phase="plan")}
+            if name in {"plan-review", "plan-dispatch", "plan-presented", "plan-revise"}:
+                return self._plan_action(store, name, data)
             if name == "tasks":
                 return {"task": store.create_task(field(data, "project_id", size=180),
                                                   field(data, "title", size=200),
@@ -255,6 +283,14 @@ class Service:
                                                       field(data, "text"),
                                                       task_id=field(data, "task_id", "", 180) or None)}
             task_id = field(data, "task_id", size=180)
+            if name == "bot-retry":
+                task = store.get_task(task_id)
+                if not task_id.startswith("bot-") or task["status"] != "quota_limited":
+                    raise ValueError("Only a planning request waiting for quota may be retried here.")
+                scope = save_bot_request(store, task_id)
+                if not scope:
+                    raise ValueError("The original scope could not be verified; submit a new planning request.")
+                return {"task": task, **self._launch(store, task_id, scope, phase="plan")}
             if name == "assign-role":
                 return {"task": store.assign_role(task_id, field(data, "role_id", "", 180) or None,
                                                    expected_version=data.get("version"))}
@@ -265,11 +301,20 @@ class Service:
                 store.add_dependency(task_id, field(data, "depends_on", size=180))
                 return {"ok": True}
             if name == "revise":
-                return {"task": store.revise(task_id, field(data, "instruction"))}
+                task = store.revise(task_id, field(data, "instruction"))
+                if task_id in self.active:
+                    self.active[task_id][0].set()
+                return {"task": task}
             if name == "verify":
+                if task_id in self.active:
+                    raise ValueError("Wait for the runtime result and checkpoint before verification.")
+                scope = store.get_plan_for_task(task_id)
+                if scope and (not scope["matches"] or type(data.get("revision")) is not int):
+                    raise ValueError("This plan task changed or lacks a current revision.")
                 store.verify(task_id, {"evidence": field(data, "evidence")},
-                             expected_revision=data.get("revision"))
-                return {"ok": True}
+                             expected_revision=data.get("revision"), expected_plan=scope)
+                result = self._dispatch_plan(store, store.get_plan(scope["plan_id"])) if scope else {}
+                return {"ok": True, "dispatch": result}
             if name == "reconcile-stopped":
                 if task_id in self.active:
                     raise ValueError("The local worker is still attached.")
@@ -288,8 +333,132 @@ class Service:
             if name == "control":
                 return self._control(store, task_id, field(data, "action", size=20))
             if name == "run":
-                return self._launch(store, task_id, data)
+                scope = store.get_plan_for_task(task_id)
+                if scope and scope["node"]["mode"] == "text":
+                    raise ValueError("Use Dispatch on the approved plan for this tool-free task.")
+                if scope and not scope["matches"]:
+                    raise ValueError("The task no longer matches the approved plan.")
+                if task_id.startswith("bot-"):
+                    raise ValueError("Start planning from the project bot; this is not an execution task.")
+                if scope:
+                    if str(self._workdir(data).relative_to(self.root)) != scope["workspace"]:
+                        raise ValueError("The workspace differs from the reviewed plan.")
+                    instruction = field(data, "instruction", scope["node"]["instruction"])
+                    if instruction != scope["node"]["instruction"]:
+                        raise ValueError("The instruction differs from the reviewed plan.")
+                return self._launch(store, task_id, data, plan_scope=scope)
         raise KeyError("Unknown Hybrid action.")
+
+    def _memory_candidate(self, store, name, data):
+        vault, project = self._vault_project(store, data)
+        if name == "memory-candidate-stage":
+            task = store.get_task(field(data, "task_id", size=180))
+            if task["project_id"] != project or task["status"] != "verified":
+                raise ValueError("Memory candidates need current verified evidence from this project.")
+            note_id = field(data, "note_id", "", 180) or None
+            evidence = [f'task:{task["id"]}:revision:{task["revision"]}']
+            return {"candidate": vault.stage_candidate(
+                project, kind="update" if note_id else "create", body=field(data, "text"),
+                source="Verified task: " + task["title"][:200], evidence=evidence,
+                category=field(data, "category", "", 50) or None, note_id=note_id,
+                expected_version=field(data, "expected_version", "", 80) or None,
+            )}
+        ref = field(data, "candidate_id", size=64)
+        digest, reviewer = field(data, "expected_digest", size=64), field(data, "reviewer", size=200)
+        if name == "memory-candidate-apply":
+            candidate = vault.read_candidate(project, ref)
+            for proof in candidate["evidence"]:
+                match = re.fullmatch(r"task:([A-Za-z0-9_.:-]+):revision:([0-9]+)", proof)
+                if not match:
+                    raise ValueError("Candidate lacks independently tracked evidence.")
+                task = store.get_task(match[1])
+                if (task["project_id"], task["status"], task["revision"]) != (project, "verified", int(match[2])):
+                    raise ValueError("Candidate evidence changed after staging.")
+            return vault.apply_candidate(project, ref, expected_digest=digest, reviewer=reviewer)
+        if name == "memory-candidate-reject":
+            return {"candidate": vault.reject_candidate(project, ref, expected_digest=digest, reviewer=reviewer)}
+        raise KeyError("Unknown candidate action.")
+
+    def _plan_action(self, store, name, data):
+        plan = store.get_plan(field(data, "plan_id", size=180))
+        if plan["project_id"] != field(data, "project_id", size=180):
+            raise ValueError("Plan belongs to another project.")
+        if name == "plan-revise":
+            return {"plan": store.revise_plan(plan["id"], field(data, "title", size=500), data.get("nodes"),
+                                              expected_revision=data.get("revision"),
+                                              expected_digest=data.get("digest"))}
+        if name in {"plan-review", "plan-presented"}:
+            if name == "plan-presented":
+                if plan["dispatch_options"].get("direct") is not True:
+                    raise ValueError("This submission did not authorize dispatch after display.")
+                decision = "approved"
+            else:
+                decision = field(data, "decision", size=20)
+                decision = {"approve": "approved", "reject": "rejected"}.get(decision, decision)
+            plan = store.review_plan(plan["id"], decision, expected_revision=data.get("revision"),
+                                     expected_digest=data.get("digest"))
+        if plan["status"] != "approved":
+            if name == "plan-dispatch":
+                raise ValueError("Approve the current plan before dispatching.")
+            return {"plan": plan}
+        return {"plan": plan, "dispatch": self._dispatch_plan(store, plan, retry=name == "plan-dispatch")}
+
+    def _dispatch_plan(self, store, plan, *, retry=False):
+        result = {"started": [], "held": []}
+        if self.closing or plan["status"] != "approved":
+            return result
+        ids = plan["task_ids"]
+        # Only independent approved tasks may run together, and each gets its own fresh quota reservation.
+        tasks = {tid: store.get_task(tid) for tid in ids.values()}
+        active = sum(task["status"] in {"running", "cancel_requested"} or tid in self.active
+                     for tid, task in tasks.items())
+        free_slots = self._config().get("max_plan_workers", 1) - active
+        if free_slots < 1:
+            return result
+        for node in sorted(plan["nodes"], key=lambda n: (-tasks[ids[n["id"]]]["priority"], n["id"])):
+            task_id = ids[node["id"]]
+            if task_id in self.active or node["mode"] != "text":
+                continue
+            task = store.get_task(task_id)
+            allowed = {"queued", "quota_limited"} if retry else {"queued"}
+            if task["status"] not in allowed:
+                continue
+            deps = [store.get_task(ids[dep]) for dep in node["depends_on"]]
+            if any(dep["status"] != "verified" or not store.get_plan_for_task(dep["id"])["matches"] for dep in deps):
+                continue
+            try:
+                scope = store.get_plan_for_task(task_id)
+                if not scope["matches"]:
+                    raise ValueError("Scope changed after approval; submit a new plan.")
+                references = []
+                for dep in deps:
+                    checkpoint = store.latest_checkpoint(dep["id"])
+                    excerpt = (checkpoint or {}).get("state", {}).get("output_excerpt", "")
+                    references.append({"title": dep["title"], "task_id": dep["id"], "excerpt": excerpt[:800]})
+                for ref, dependency in zip(references, deps):
+                    ref["version"] = str(dependency["revision"])
+                opts = {"workspace": plan["dispatch_options"]["workspace"], "runtime": "claude",
+                        "instruction": worker_prompt(node, references)}
+                if node["role_id"]:
+                    role = store.get_role(node["role_id"])
+                    if role["preferred_runtime"] not in (None, "", "claude"):
+                        result["held"].append({"task_id": task_id, "reason": "Role has no verified tool-free route."})
+                        continue
+                    if role["preferred_model"]:
+                        opts["model"] = role["preferred_model"]
+                response = self._launch(store, task_id, opts, phase="plan-worker", plan_scope=scope,
+                                        context_refs=references)
+            except (ValueError, KeyError) as exc:
+                result["held"].append({"task_id": task_id, "reason": str(exc)})
+                continue
+            if response["status"] == "running":
+                result["started"].append(task_id)
+                free_slots -= 1
+                if free_slots == 0:
+                    break
+                continue
+            result["held"].append({"task_id": task_id, "reason": response["reason"]})
+        return result
 
     def _control(self, store, task_id, action):
         running = self.active.get(task_id)
@@ -307,10 +476,15 @@ class Service:
             raise ValueError("Unknown control action.")
         return {"ok": True}
 
-    def _launch(self, store, task_id, data):
+    def _launch(self, store, task_id, data, *, phase="work", plan_scope=None, context_refs=()):
         from freehand.hybrid.policy import PolicyLedger, configured_options, configured_request
 
+        if self.closing:
+            raise ValueError("The workbench is stopping.")
+        limited = phase in {"plan", "plan-worker"}
         runtime = field(data, "runtime", "claude", 20)
+        if limited and runtime != "claude":
+            raise ValueError("This workbench only supports tool-free planning on Claude Code.")
         runtime = "agy" if runtime == "antigravity" else runtime
         if runtime not in RUNTIMES and runtime != "auto":
             raise ValueError("Unknown runtime.")
@@ -318,7 +492,11 @@ class Service:
             raise ValueError("Fast is disabled under the subscription-only policy.")
         task = store.get_task(task_id)
         workdir = self._workdir(data)
-        instruction = field(data, "instruction", task.get("instruction") or task["title"])
+        instruction = field(data, "instruction", task.get("instruction") or task["title"], 48000 if limited else 16000)
+        workspace = str(workdir.relative_to(self.root))
+        direct = phase == "plan" and data.get("direct") is True
+        if phase == "plan":
+            instruction = proposal_prompt(instruction, store.list_roles(task["project_id"]), data.get("prior"))
         configs = self._config().get("runtimes", {})
         model = field(data, "model", "", 180)
         effort = field(data, "effort", "", 32)
@@ -326,7 +504,8 @@ class Service:
             raise ValueError("Invalid model ID.")
         attempt_id = _request_id(data)
         fingerprint = hashlib.sha256(json.dumps(
-            [task_id, runtime, model, effort, str(workdir), instruction, data.get("resume"), task["revision"]],
+            [task_id, runtime, model, effort, str(workdir), instruction, data.get("resume"), task["revision"], phase,
+             data.get("task_class"), data.get("required_tools")],
             ensure_ascii=False).encode("utf-8")).hexdigest()
         try:
             existing = store.get_attempt(attempt_id)
@@ -346,7 +525,14 @@ class Service:
         reserved = False
         try:
             selection = configs if runtime == "auto" else {runtime: configs.get(runtime)}
-            routes = configured_options(ledger, selection)
+            task_class = field(data, "task_class", "", 64)
+            tools = data.get("required_tools", [])
+            if (not isinstance(tools, list) or len(tools) > 16
+                    or any(not isinstance(tool, str) or not IDENT.fullmatch(tool) for tool in tools)):
+                raise ValueError("Expected up to 16 named required capabilities.")
+            if limited and tools:
+                raise ValueError("This plan phase is tool-free.")
+            routes = configured_options(ledger, selection, task_class=task_class or None)
             if runtime != "auto" and not model:
                 configured = configs.get(runtime) or {}
                 model = configured.get("model") or RUNTIMES[runtime][1]
@@ -360,7 +546,7 @@ class Service:
                 raise ValueError("Effort is not in this model's verified local capabilities.")
             # A manually named route may be unranked. Automatic routing never treats unknown quality as adequate.
             request = configured_request(routes, configs, runtime=None if runtime == "auto" else runtime,
-                                         model=model or None, effort=effort or None, fast=False,
+                                         model=model or None, effort=effort or None, fast=False, tools=tools,
                                          min_quality=1 if runtime == "auto" else 0)
             decision = ledger.reserve(attempt_id, routes, request)
             if decision.status != "ready" or decision.route is None:
@@ -370,13 +556,28 @@ class Service:
             reserved = True
             route = decision.route
             runtime, model = route.runtime, route.model
-            resume_id, instruction = self._context(store, task, data, route, workdir, instruction)
+            resume_id = None
+            if not limited:
+                resume_id, instruction = self._context(store, task, data, route, workdir, instruction)
             attempt = store.start_attempt(task_id, runtime, model=model, account=route.account, attempt_id=attempt_id,
-                                          session_id=resume_id)
+                                          session_id=resume_id, phase=phase, expected_plan=plan_scope)
+            context = None
+            if not limited:
+                context = store.prepare_context(attempt_id, limit=50, inherit=bool(resume_id))
+                augmented = append_context(instruction, context)
+                if augmented is None or context["has_more"]:
+                    store.apply_event(attempt_id, uuid.uuid4().hex, "blocked", {
+                        "status": "waiting_user", "reason": "Review and reduce the pending context before dispatch.",
+                    })
+                    ledger.release(attempt_id, consumed=False)
+                    ledger.close()
+                    return {"status": "waiting_user", "reason": "Context exceeds the automatic handoff bounds."}
+                instruction = augmented
             store.apply_event(attempt_id, uuid.uuid4().hex, "decision", {
                 "text": "Plan: run on a verified subscription, store the output, then verify the result.",
                 "runtime": runtime, "model": model, "effort": effort, "fast": False, "reason": decision.reason,
-                "workspace": str(workdir.relative_to(self.root)), "resumed": bool(resume_id), "request_hash": fingerprint,
+                "workspace": workspace, "resumed": bool(resume_id), "request_hash": fingerprint,
+                "outer_prompt_bytes": len(instruction.encode("utf-8")), "phase": phase,
             })
         except Exception:
             if reserved:
@@ -387,7 +588,7 @@ class Service:
         thread = threading.Thread(target=self._run, daemon=True,
                                   args=(task_id, attempt_id, runtime, model, effort, workdir, instruction, stop, ledger,
                                         (route.provider, route.account, route.pool, task["project_id"]), resume_id,
-                                        "bot" if data.get("activity") == "bot" else "worker"))
+                                        phase, workspace, plan_scope, direct, context, context_refs))
         self.active[task_id] = (stop, thread)
         thread.start()
         return {"attempt": attempt, "status": "running"}
@@ -398,7 +599,8 @@ class Service:
             attempts = store.attempts(task_id)
             candidate = attempts[-1] if attempts else None
             if not candidate or candidate["runtime"] != route.runtime or candidate["account"] != route.account \
-                    or candidate["model"] != route.model or not candidate["session_id"]:
+                    or candidate["model"] != route.model or not candidate["session_id"] \
+                    or candidate["status"] not in {"partial", "verified"}:
                 raise ValueError("No matching prior session for this task. Start a new phase with a handoff.")
             prior = store.timeline_tail(task["project_id"], task_id=task_id, limit=500, important_only=True)
             if not any(event.get("attempt_id") == candidate["id"] and event.get("kind") == "decision"
@@ -419,10 +621,11 @@ class Service:
         return {"status": "quota_limited", "reason": reason, "reset_at": reset_at}
 
     def _run(self, task_id, attempt_id, runtime, model, effort, workdir, instruction, cancel, ledger, usage_scope,
-             resume_id, activity):
+             resume_id, phase, workspace, plan_scope, direct, context, context_refs):
         provider, account, pool, project = usage_scope
         consumed = False
         seen_terminal = False
+        completed = False
         cli_version = ""
         open_tools: set[str] = set()
         terminal = {"finished", "error", "cancelled", "blocked"}
@@ -433,9 +636,10 @@ class Service:
                                         cancel=cancel, resume_id=resume_id)
             else:
                 from freehand.hybrid.runtime import run_external
+                restrictions = {"proposal_only": True} if phase in {"plan", "plan-worker"} else {}
                 events = run_external(runtime, instruction, cwd=workdir, model=model, effort=effort or None,
                                       fast=False, account_verified=True, overages_disabled=True,
-                                      cancel=cancel, resume_id=resume_id)
+                                      cancel=cancel, resume_id=resume_id, **restrictions)
             with Store(self.database) as store:
                 for seq, event in enumerate(events, 1):
                     kind = translation.get(event.get("kind"), event.get("kind"))
@@ -449,6 +653,26 @@ class Service:
                         "error", "model", "requested_model", "effective_model", "effective_effort", "permission_mode",
                         "tool_id", "name", "step", "code",
                     }}
+                    if phase == "plan" and kind in {"output", "session"}:
+                        continue
+                    if kind == "tool" and phase in {"plan", "plan-worker"}:
+                        self._unknown_action(store, attempt_id)
+                        cancel.set()
+                        kind, payload = "error", {"reason": "Tool event in a tool-free run; review before retrying."}
+                    if kind == "finished" and phase == "plan":
+                        try:
+                            with self.lock:
+                                if self.closing or cancel.is_set():
+                                    raise ValueError("Planning interrupted.")
+                                proposal = decode_proposal(payload.get("text"))
+                                plan = store.create_plan(project, proposal["title"], proposal["nodes"],
+                                                         plan_id="plan-" + attempt_id, origin_task_id=task_id,
+                                                         dispatch_options={"workspace": workspace, "direct": direct},
+                                                         expected_origin_revision=store.get_attempt(
+                                                             attempt_id)["revision"])
+                            payload["text"] = "Plan ready for review: " + plan["title"]
+                        except (ValueError, KeyError) as error:
+                            kind, payload = "error", {"reason": str(error)}
                     if isinstance(payload.get("text"), str):
                         payload["text"] = payload["text"][:16000]
                     if kind == "session" and not payload.get("session_id"):
@@ -468,7 +692,8 @@ class Service:
                             ledger.record_result(attempt=attempt_id, event=canonical, provider=provider,
                                                  runtime=runtime, model=model, account=account, pool=pool,
                                                  project=project, source_version=cli_version,
-                                                 new_process=not resume_id, activity=activity)
+                                                 new_process=not resume_id,
+                                                 activity="bot" if phase == "plan" else "worker")
                     if kind == "blocked":
                         payload["status"] = "quota_limited" if event.get("code") == "quota" else "waiting_user"
                     if kind in {"error", "cancelled", "blocked"} and open_tools:
@@ -477,12 +702,21 @@ class Service:
                     if kind in terminal:
                         seen_terminal = True
                         if kind == "finished":
+                            applied = bool(outcome["applied"])
+                            if applied and context:
+                                store.ack_context(context)
+                            if applied and context_refs:
+                                for ref in context_refs:
+                                    store.save_read(attempt_id, ref["task_id"], ref["version"],
+                                                    "verified-excerpt", retention="summary")
                             state = {"revision": store.get_attempt(attempt_id)["revision"],
                                      "output_excerpt": str(payload.get("text") or "")[:6000],
                                      "review": "Runtime completed; acceptance pending.",
                                      "session": store.get_attempt(attempt_id)["session_id"]}
-                            store.checkpoint(attempt_id, state, cursor=outcome["cursor"],
-                                             expected_revision=state["revision"])
+                            if applied:
+                                store.checkpoint(attempt_id, state, cursor=outcome["cursor"],
+                                                 expected_revision=state["revision"])
+                                completed = True
                         break
                 if not seen_terminal:
                     if open_tools:
@@ -503,6 +737,9 @@ class Service:
                 ledger.close()
                 with self.lock:
                     self.active.pop(task_id, None)
+                    if plan_scope and completed and not self.closing:
+                        with Store(self.database) as store:
+                            self._dispatch_plan(store, store.get_plan(plan_scope["plan_id"]))
 
     @staticmethod
     def _unknown_action(store, attempt_id):

@@ -66,11 +66,12 @@
   </section>
   <footer><span>FREEHAND / HYBRID</span><span>浏览导图、筛选和刷新不会调用模型。</span></footer>
 </main>
-<dialog id="dialog" aria-labelledby="dialog-title">
+<dialog id="dialog" aria-labelledby="dialog-title" aria-describedby="dialog-help">
   <form id="form">
     <p class="kicker">项目操作</p><h2 id="dialog-title"></h2><p class="muted" id="dialog-help"></p>
     <div id="fields"></div><p id="form-error" role="alert" hidden></p>
     <div class="dialog-actions"><button type="button" id="dismiss">返回</button>
+      <button class="risk" type="button" id="reject-plan" hidden>驳回计划</button>
       <button class="primary" id="submit" type="submit">保存</button></div>
   </form>
 </dialog>

@@ -121,6 +121,27 @@ select, input, textarea { padding: .48rem .6rem; }
 #inspector ul { margin: .25rem 0; padding-left: 1.1rem; }
 #inspector li, .datum, .note-body { overflow-wrap: anywhere; }
 .note-body { white-space: pre-wrap; max-height: 16rem; overflow: auto; }
+.plans { border-top: 1px solid var(--line); padding-top: .1rem; margin: 1rem 0; }
+.plans>p+button { margin-top: .4rem; }
+.plan-card { border: 1px solid var(--line); border-radius: .65rem; margin: .55rem 0; padding: .65rem; }
+.plan-card[data-plan-status=pending] { border-left: 3px solid var(--accent); }
+.plan-card h5 { margin: .3rem 0; font-size: .94rem; line-height: 1.4; overflow-wrap: anywhere; }
+.plan-card .actions { margin-top: .45rem; }
+.direct-plan { background: var(--paper); }
+.direct-outline { margin: .35rem 0; padding-left: 1.25rem; }
+.direct-node { padding: .3rem 0; }
+.direct-node+li { border-top: 1px solid var(--line); }
+.direct-node strong, .direct-node .kind { display: block; }
+.plan-preview, .memory-view { margin-top: .85rem; }
+.plan-nodes { margin: .75rem 0 0; padding-left: 1.3rem; }
+.plan-node { padding: .65rem .75rem; margin-top: .45rem; border: 1px solid var(--line); border-radius: .6rem; }
+.plan-node h3 { font-size: .96rem; overflow-wrap: anywhere; }
+.plan-instruction { white-space: pre-wrap; overflow-wrap: anywhere; margin: .55rem 0; font-size: .86rem; }
+.memory-row { overflow-wrap: anywhere; padding: .55rem 0; border-top: 1px solid var(--line); }
+.memory-row button { margin-top: .35rem; }
+.memory-page .datum, .memory-page li { overflow-wrap: anywhere; }
+button[aria-pressed=true]:not(.active) { border-color: var(--accent); }
+dialog:has(.plan-preview) { width: min(42rem, calc(100vw - 2rem)); }
 .kind, .tag { font-size: .7rem; color: var(--muted); }
 .tag { display: inline-block; padding: .13rem .48rem; background: var(--quiet); border-radius: 3rem; }
 .datum { margin: .3rem 0; display: grid; grid-template-columns: 4.7rem minmax(0, 1fr); gap: .3rem; }
@@ -141,6 +162,9 @@ dialog::backdrop { background: #111a1688; }
 #fields label { display: block; margin-top: .7rem; }
 #fields :is(input,textarea,select) { width: 100%; }
 #fields textarea { min-height: 5rem; resize: vertical; }
+#fields .direct-choice { display: flex; align-items: baseline; gap: .45rem; }
+#fields .direct-choice input { width: auto; margin: 0; accent-color: var(--accent); }
+#fields .direct-choice span { margin: 0; color: var(--ink); font-size: .85rem; }
 @media (max-width: 830px) {
   main { padding-inline: .7rem; }
   .workspace { grid-template-columns: minmax(0, 1fr) minmax(15rem, 36%); }

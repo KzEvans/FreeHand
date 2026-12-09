@@ -1,7 +1,7 @@
 """Opt-in, project-scoped Markdown memories. The vault is authoritative, not a task store.
 
 Select an existing *absolute* vault directory. Only FreeHand Hybrid/projects/<project>
-is scanned. History and competing proposals are private to that directory and never
+is scanned. History, competing proposals and staged maintenance reviews never
 participate in recall. No model, background watcher, or account access is required.
 """
 
@@ -30,6 +30,10 @@ _FIELDS = ("id", "project_id", "category", "source", "status", "applies_to", "su
 _MARKER = b"---\nfreehand_schema: 1\n"
 _MAX_BYTES = 128 * 1024
 _MAX_ENTRIES = 10000
+_REVIEW_PENDING = 32
+_REVIEW_CLOSED = 64
+_REVIEW_BYTES = 160 * 1024
+_REVIEW_ACTIONS = {"pending", "publishing", "applied", "rejected", "dismissed"}
 _SECRET = re.compile(
     r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
     r"|\b(?:authorization|proxy-authorization|set-cookie|cookie)\s*:\s*\S+"
@@ -336,57 +340,221 @@ class VaultMemory:
     def update(self, project_id, note_id, *, expected_version, body, source, status=None, applies_to=None):
         _version(expected_version)
         with self._area(project_id, write=True) as root:
-            old, before, path = self._one(root, project_id, note_id)
+            current = self._one(root, project_id, note_id)
+            old = current[0]
             note = dict(old, body=body, source=source, status=old["status"] if status is None else status,
                         applies_to=old["applies_to"] if applies_to is None else applies_to,
                         supersedes=expected_version, updated_at=_now())
-            data = _render(note)
+            return self._update_note(root, current, note)
 
-            def conflict(reason):
-                proposal = self._snapshot(root, note_id, data, kind=".proposals")
-                return MemoryConflict(reason, current_version=old["version"],
-                                      proposal=str(Path(self.directory, "projects", project_id, proposal)))
+    def _update_note(self, root, current, note, *, retain_conflict=True):
+        old, before, path = current
+        project, note_id = old["project_id"], old["id"]
+        data = _render(note)
 
-            if old["version"] != expected_version:
-                raise conflict("source changed; candidate saved separately and current note not overwritten")
-            if all(old[k] == note[k] for k in ("body", "source", "status", "applies_to")):
-                return old
-            self._snapshot(root, note_id, before)
-            with contextlib.ExitStack() as stack:
-                parent = root
-                for part in path.parent.parts:
-                    parent = stack.enter_context(_dir(parent, part))
-                name = path.name
-                slot = ".freehand-exchange-" + uuid.uuid4().hex
-                _new_file(parent, slot, data)
-                try:
-                    _exchange(parent, slot, name)
-                except OSError as err:
-                    os.unlink(slot, dir_fd=parent)
-                    if err.errno == errno.ENOENT:
-                        raise conflict("source moved or was deleted; candidate was not installed") from err
-                    raise
-                # After a swap failure to read any displaced data is also a conflict.
-                def matches(filename, expected):
-                    try:
-                        return _plain(parent, filename) == expected
-                    except (OSError, ValueError):
-                        return False
+        def conflict(reason):
+            candidate = None
+            if retain_conflict:
+                relative = self._snapshot(root, note_id, data, kind=".proposals")
+                candidate = str(Path(self.directory, "projects", project, relative))
+            return MemoryConflict(reason, current_version=old["version"], proposal=candidate)
 
-                if not matches(slot, before):
-                    # Preserve a human edit even if it arrived exactly between scan and swap.
-                    if matches(name, data):
-                        try:
-                            _exchange(parent, name, slot)
-                        except OSError:
-                            pass  # Never unlink an object we cannot identify.
-                    if matches(slot, data):
-                        os.unlink(slot, dir_fd=parent)
-                    raise conflict("source changed during publication; preserved competing contents")
+        if old["version"] != note["supersedes"]:
+            extra = "; candidate saved separately" if retain_conflict else ""
+            raise conflict("source changed; current note not overwritten" + extra)
+        if all(old[k] == note[k] for k in ("body", "source", "status", "applies_to")):
+            return old
+        self._snapshot(root, note_id, before)
+        with contextlib.ExitStack() as stack:
+            parent = root
+            for part in path.parent.parts:
+                parent = stack.enter_context(_dir(parent, part))
+            name = path.name
+            slot = ".freehand-exchange-" + uuid.uuid4().hex
+            _new_file(parent, slot, data)
+            try:
+                _exchange(parent, slot, name)
+            except OSError as err:
                 os.unlink(slot, dir_fd=parent)
-                os.fsync(parent)
-            self._snapshot(root, note_id, data)
-            return dict(note, version=_hash(data))
+                if err.errno == errno.ENOENT:
+                    raise conflict("source moved or was deleted; candidate was not installed") from err
+                raise
+
+            def matches(filename, expected):
+                try:
+                    return _plain(parent, filename) == expected
+                except (OSError, ValueError):
+                    return False
+
+            if not matches(slot, before):
+                # Do not discard a human edit arriving between scan and swap.
+                if matches(name, data):
+                    try:
+                        _exchange(parent, name, slot)
+                    except OSError:
+                        pass  # Leave the displaced inode recoverable if it cannot be restored.
+                if matches(slot, data):
+                    os.unlink(slot, dir_fd=parent)
+                raise conflict("source changed during publication; preserved competing contents")
+            os.unlink(slot, dir_fd=parent)
+            os.fsync(parent)
+        self._snapshot(root, note_id, data)
+        return dict(note, version=_hash(data))
+
+    def stage_candidate(self, project_id, *, kind, body, source, evidence, category=None, note_id=None,
+                        expected_version=None, status=None, applies_to=None, reason=""):
+        """Stage explicit curated evidence; never source raw runs or alter current Markdown."""
+        _project(project_id)
+        if kind == "create":
+            if note_id is not None or expected_version is not None:
+                raise ValueError("create candidate expects no existing note or base")
+            payload = _review_payload(project_id, kind, body, source, evidence, category, None, None,
+                                      status if status is not None else "proposed",
+                                      applies_to if applies_to is not None else "", reason)
+        elif kind == "update":
+            _id(note_id)
+            _version(expected_version)
+        else:
+            raise ValueError("unknown candidate kind")
+        with self._area(project_id, write=True, create=kind == "create") as root:
+            if kind == "update":
+                current = self._one(root, project_id, note_id)[0]
+                if current["version"] != expected_version:
+                    raise MemoryConflict("candidate base no longer matches", current_version=current["version"])
+                if category is not None and category != current["category"]:
+                    raise ValueError("a candidate cannot change the category of a note")
+                payload = _review_payload(project_id, kind, body, source, evidence, current["category"],
+                                          note_id, expected_version, current["status"] if status is None else status,
+                                          current["applies_to"] if applies_to is None else applies_to, reason)
+            digest = _review_digest(payload)
+            with _dir(root, ".review", create=True) as queue:
+                try:
+                    old = _read_review(queue, project_id, digest)
+                except KeyError:
+                    pass
+                else:
+                    return _show_review(old)
+                records = _all_reviews(queue, project_id)
+                if sum(row["status"] in {"pending", "publishing"} for row in records) >= _REVIEW_PENDING:
+                    raise ValueError("candidate queue is full; review or dismiss existing candidates first")
+                row = dict(payload=payload, digest=digest, created_at=_now(), status="pending",
+                           reviewer=None, reviewed_at=None, result_version=None, resolved_at=None, resolved_by=None)
+                _save_review(queue, row, initial=True)
+                return _show_review(row)
+
+    def list_candidates(self, project_id):
+        """List staged own-project candidates and retained receipts without reading a history transcript."""
+        with contextlib.ExitStack() as stack:
+            try:
+                root = stack.enter_context(self._area(project_id))
+                queue = stack.enter_context(_dir(root, ".review"))
+            except FileNotFoundError:
+                return []
+            rows = sorted(_all_reviews(queue, project_id), key=lambda x: (x["created_at"], x["digest"]), reverse=True)
+            return [_show_review(row, detail=False) for row in rows]
+
+    def read_candidate(self, project_id, candidate_id):
+        _version(candidate_id)
+        with self._review_area(project_id) as (_, queue):
+            return _show_review(_read_review(queue, project_id, candidate_id))
+
+    @contextlib.contextmanager
+    def _review_area(self, project_id, *, write=False):
+        with contextlib.ExitStack() as stack:
+            try:
+                root = stack.enter_context(self._area(project_id, write=write))
+                queue = stack.enter_context(_dir(root, ".review"))
+            except FileNotFoundError:
+                raise KeyError("candidate does not exist in this project") from None
+            yield root, queue
+
+    def apply_candidate(self, project_id, candidate_id, *, expected_digest, reviewer):
+        """Explicit CAS approval. A retry of ambiguous publication never writes the Markdown again."""
+        reviewer = _review_action(candidate_id, expected_digest, reviewer)
+        with self._review_area(project_id, write=True) as (root, queue):
+            row = _read_review(queue, project_id, candidate_id)
+            note_id = _review_note_id(row["payload"], candidate_id)
+            current = self._current_optional(root, project_id, note_id)
+            note = current[0] if current else None
+            if row["status"] == "applied":
+                result = note if note and note["version"] == row["result_version"] else None
+                return {"candidate": _show_review(row), "note": result}
+            if row["status"] in {"rejected", "dismissed"}:
+                raise MemoryConflict("candidate was already closed without approval")
+            if row["status"] == "publishing":
+                if note is None or note["version"] != row["result_version"]:
+                    raise MemoryConflict("publication is uncertain; reconcile current Markdown, do not retry blindly")
+                self._snapshot(root, note_id, current[1])
+                _close_review(queue, project_id, row, "applied", reviewer)
+                return {"candidate": _show_review(row), "note": note}
+
+            payload = row["payload"]
+            if payload["kind"] == "create":
+                if note or self._has_history(root, note_id):
+                    raise MemoryConflict("candidate note already exists or was previously removed; will not recreate")
+            elif note is None or note["version"] != payload["base_version"]:
+                raise MemoryConflict("candidate base changed; current Markdown not overwritten",
+                                     current_version=note["version"] if note else None)
+
+            stamp = _now()
+            proposed = _review_note(payload, candidate_id, stamp)
+            data = _render(proposed)
+            same = note and all(proposed[k] == note[k] for k in ("body", "source", "status", "applies_to"))
+            row.update(reviewer=reviewer, reviewed_at=stamp, result_version=note["version"] if same else _hash(data))
+            if same:
+                _close_review(queue, project_id, row, "applied", reviewer)
+                return {"candidate": _show_review(row), "note": note}
+
+            # Record the intent durably first. If either write is interrupted, a human
+            # can confirm the exact resulting version, but no recovery path repeats it.
+            row["status"] = "publishing"
+            _save_review(queue, row)
+            if current is None:
+                name = note_id + ".md"
+                with _dir(root, ".history", create=True) as archive, _dir(archive, note_id, create=True):
+                    # A tombstone prevents recreation after review receipts are pruned.
+                    os.fsync(archive)
+                    os.fsync(root)
+                _publish_new(root, name, data)
+                self._snapshot(root, note_id, data)
+                result = dict(proposed, version=row["result_version"],
+                              path=str(Path(self.directory, "projects", project_id, name)))
+            else:
+                result = self._update_note(root, current, dict(proposed, path=note["path"]), retain_conflict=False)
+            if result["version"] != row["result_version"]:
+                raise MemoryConflict("unexpected published version; reconcile current Markdown")
+            _close_review(queue, project_id, row, "applied", reviewer)
+            return {"candidate": _show_review(row), "note": result}
+
+    def reject_candidate(self, project_id, candidate_id, *, expected_digest, reviewer):
+        reviewer = _review_action(candidate_id, expected_digest, reviewer)
+        with self._review_area(project_id, write=True) as (root, queue):
+            row = _read_review(queue, project_id, candidate_id)
+            if row["status"] == "applied":
+                raise MemoryConflict("candidate was applied; undo through versioned rollback")
+            if row["status"] == "publishing":
+                current = self._current_optional(root, project_id, _review_note_id(row["payload"], candidate_id))
+                if current and current[0]["version"] == row["result_version"]:
+                    raise MemoryConflict("publication is visible; confirm it before considering rollback")
+                _close_review(queue, project_id, row, "dismissed", reviewer)
+            elif row["status"] == "pending":
+                _close_review(queue, project_id, row, "rejected", reviewer)
+            return _show_review(row)
+
+    @staticmethod
+    def _current_optional(root, project, note_id):
+        try:
+            return VaultMemory._one(root, project, note_id)
+        except KeyError:
+            return None
+
+    @staticmethod
+    def _has_history(root, note_id):
+        try:
+            with _dir(root, ".history") as base, _dir(base, note_id):
+                return True
+        except FileNotFoundError:
+            return False
 
     def history(self, project_id, note_id):
         """Explicit history only; never used as current data or as fallback after deletion."""
@@ -416,6 +584,154 @@ class VaultMemory:
             old = self._historical(folder, version, project_id, note_id)
         return self.update(project_id, note_id, expected_version=expected_version, body=old["body"],
                            status=old["status"], applies_to=old["applies_to"], source=f"{source} (restored {version})")
+
+
+def _review_text(value, field, limit, *, blank=False, multiline=False):
+    if (not isinstance(value, str) or len(value) > limit or "\0" in value
+            or (not blank and not value.strip()) or (not multiline and ("\n" in value or "\r" in value))):
+        raise ValueError(f"invalid candidate {field}")
+    if _SECRET.search(value):
+        raise ValueError("credential-like data cannot be saved as a candidate")
+    return value if multiline else value.strip()
+
+
+def _review_payload(project, kind, body, source, evidence, category, note_id, base, status, applies_to, reason):
+    _project(project)
+    if kind == "update":
+        _id(note_id)
+        _version(base)
+    elif kind != "create" or note_id is not None or base is not None:
+        raise ValueError("invalid candidate operation or base")
+    if not isinstance(category, str) or category not in _CATEGORIES:
+        raise ValueError("unsupported candidate category")
+    if not isinstance(status, str) or status not in _STATUSES:
+        raise ValueError("unsupported candidate status")
+    if not isinstance(evidence, (list, tuple)) or not 1 <= len(evidence) <= 8:
+        raise ValueError("provide one to eight explicit source references")
+    refs = sorted({_review_text(ref, "evidence reference", 240) for ref in evidence})
+    payload = dict(project_id=project, kind=kind, note_id=note_id, base_version=base, category=category,
+                   body=_review_text(body, "body", 16000, multiline=True), source=_review_text(source, "source", 600),
+                   evidence=refs, proposed_status=status,
+                   applies_to=_review_text(applies_to, "scope", 800, blank=True),
+                   reason=_review_text(reason, "reason", 800, blank=True))
+    # Validate the exact note shape including its source property before saving a draft.
+    _render(_review_note(payload, "0" * 64, "candidate"))
+    return payload
+
+
+def _review_note_id(payload, digest):
+    return payload["note_id"] or _hash(b"freehand-memory-review:" + digest.encode("ascii"))[:32]
+
+
+def _review_note(payload, digest, stamp):
+    refs = json.dumps(payload["evidence"], ensure_ascii=False, separators=(",", ":"))
+    source = f"{payload['source']} | evidence: {refs}"
+    return dict(id=_review_note_id(payload, digest), project_id=payload["project_id"], category=payload["category"],
+                body=payload["body"], source=source, status=payload["proposed_status"],
+                applies_to=payload["applies_to"], supersedes=payload["base_version"] or "", updated_at=stamp)
+
+
+def _review_json(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _review_digest(payload):
+    return _hash(_review_json(payload))
+
+
+def _review_action(candidate_id, expected_digest, reviewer):
+    if _version(candidate_id) != _version(expected_digest):
+        raise MemoryConflict("review digest does not match the selected candidate")
+    return _review_text(reviewer, "reviewer", 200)
+
+
+def _read_review(fd, project, digest):
+    name = _version(digest) + ".json"
+    try:
+        handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    except FileNotFoundError:
+        raise KeyError("candidate does not exist in this project") from None
+    with os.fdopen(handle, "rb") as stream:
+        stat_result = os.fstat(handle)
+        if not stat.S_ISREG(stat_result.st_mode) or stat_result.st_nlink != 1 or stat_result.st_size > _REVIEW_BYTES:
+            raise MemoryConflict("invalid candidate file")
+        data = stream.read(_REVIEW_BYTES + 1)
+    try:
+        if len(data) > _REVIEW_BYTES:
+            raise ValueError("candidate exceeds size limit")
+        row = json.loads(data)
+        payload = row["payload"]
+        expected = _review_payload(payload["project_id"], payload["kind"], payload["body"], payload["source"],
+                                   payload["evidence"], payload["category"], payload["note_id"],
+                                   payload["base_version"], payload["proposed_status"], payload["applies_to"],
+                                   payload["reason"])
+        if (expected != payload or payload["project_id"] != project or row["digest"] != digest
+                or _review_digest(payload) != digest or row["status"] not in _REVIEW_ACTIONS):
+            raise ValueError("candidate scope or fingerprint changed")
+        _review_text(row["created_at"], "creation time", 80)
+        closed = row["status"] in {"applied", "rejected", "dismissed"}
+        attempted = row["status"] in {"publishing", "applied", "dismissed"}
+        if closed:
+            _review_text(row["resolved_at"], "resolution time", 80)
+            _review_text(row["resolved_by"], "resolver", 200)
+        elif row["resolved_at"] is not None or row["resolved_by"] is not None:
+            raise ValueError("open candidate cannot have a resolution")
+        if attempted:
+            _version(row["result_version"])
+            _review_text(row["reviewer"], "reviewer", 200)
+            _review_text(row["reviewed_at"], "review time", 80)
+        elif any(row[field] is not None for field in ("result_version", "reviewer", "reviewed_at")):
+            raise ValueError("unpublished candidate cannot have a result")
+        return row
+    except (ValueError, TypeError, KeyError) as error:
+        raise MemoryConflict("candidate integrity check failed") from error
+
+
+def _all_reviews(fd, project):
+    files = [name[:-5] for name in os.listdir(fd) if name.endswith(".json") and _HASH.fullmatch(name[:-5])]
+    if len(files) > 512:
+        raise MemoryConflict("candidate queue exceeds safe scan limit")
+    return [_read_review(fd, project, filename) for filename in files]
+
+
+def _save_review(fd, row, *, initial=False):
+    target = row["digest"] + ".json"
+    data = _review_json(row)
+    if len(data) > _REVIEW_BYTES:
+        raise ValueError("candidate exceeds size limit")
+    if initial:
+        _publish_new(fd, target, data)
+        return
+    temp = ".review-" + uuid.uuid4().hex
+    _new_file(fd, temp, data)
+    try:
+        os.replace(temp, target, src_dir_fd=fd, dst_dir_fd=fd)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(temp, dir_fd=fd)
+    os.fsync(fd)
+
+
+def _close_review(fd, project, row, state, reviewer):
+    old = sorted((r for r in _all_reviews(fd, project) if r["status"] in {"applied", "rejected", "dismissed"}),
+                 key=lambda r: (r["resolved_at"], r["digest"]), reverse=True)
+    # Retention never drops a draft or published Markdown revision. Only closed queue
+    # receipts can be pruned; current notes and the independent history stay intact.
+    for expired in old[_REVIEW_CLOSED - 1:]:
+        os.unlink(expired["digest"] + ".json", dir_fd=fd)
+    row.update(status=state, resolved_at=_now(), resolved_by=reviewer)
+    _save_review(fd, row)
+
+
+def _show_review(row, *, detail=True):
+    payload = row["payload"]
+    note_id = _review_note_id(payload, row["digest"])
+    result = {key: value for key, value in payload.items() if key != "body" or detail}
+    result.update(id=row["digest"], digest=row["digest"], note_id=note_id, status=row["status"],
+                  created_at=row["created_at"], reviewer=row.get("reviewer") or row.get("resolved_by"),
+                  result_version=row.get("result_version"), resolved_at=row.get("resolved_at"),
+                  resolved_by=row.get("resolved_by"))
+    return result
 
 
 def handoff_context(checkpoint, *, project_id, stable_rules, recent_refs=(), changes=(), same_session=False,
@@ -475,7 +791,8 @@ def vault_request(vault_path, project_id, action, data):
 
     The host must authorize project access and get vault_path from local configuration,
     never this request. Its read route must allow only list/read/history and its write
-    route only create/update/rollback. A conflict is not permission to retry blindly.
+    route only create/update/rollback. Proposal actions require the same project and
+    human review for apply/reject. A conflict is not permission to retry blindly.
     """
     if not isinstance(data, dict):
         raise ValueError("memory request must be an object")
@@ -485,6 +802,25 @@ def vault_request(vault_path, project_id, action, data):
     service = VaultMemory(vault_path)
     if action == "list":
         return {"notes": service.list(project_id, query=data.get("q", ""))}
+    if action == "candidate-list":
+        return {"candidates": service.list_candidates(project_id)}
+    if action == "candidate-read":
+        return {"candidate": service.read_candidate(project_id, data.get("candidate_id"))}
+    if action == "candidate-stage":
+        candidate = service.stage_candidate(
+            project_id, kind=data.get("kind"), category=data.get("category"), body=data.get("body"),
+            source=_source(data), evidence=data.get("evidence"), note_id=data.get("note_id"),
+            expected_version=data.get("expected_version"), status=data.get("status"), applies_to=data.get("applies_to"),
+            reason=data.get("reason", ""),
+        )
+        return {"candidate": candidate}
+    if action == "candidate-apply":
+        return service.apply_candidate(project_id, data.get("candidate_id"),
+                                       expected_digest=data.get("expected_digest"), reviewer=data.get("reviewer"))
+    if action == "candidate-reject":
+        return {"candidate": service.reject_candidate(project_id, data.get("candidate_id"),
+                                                       expected_digest=data.get("expected_digest"),
+                                                       reviewer=data.get("reviewer"))}
     if action == "read":
         return {"note": service.read(project_id, _id(data.get("id")))}
     if action == "history":
