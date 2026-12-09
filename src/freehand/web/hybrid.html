@@ -28,9 +28,6 @@
   </section>
   <div class="notice" id="notice" role="status" hidden><span id="notice-text"></span>
     <button type="button" aria-label="关闭提示" id="notice-close">×</button></div>
-  <section id="bot-pane" aria-label="项目 Bot" hidden>
-    <section id="bot-empty" class="empty"><h2>主 Bot</h2><p role="status">正在加载会话…</p></section>
-  </section>
   <section class="panel" id="global-index" hidden aria-labelledby="index-title">
     <div class="panel-head"><div><h2 id="index-title"></h2><p class="muted" id="index-help"></p></div>
       <button id="index-new-project" class="primary" type="button" hidden>新建项目</button></div>
@@ -104,21 +101,10 @@
     <label for="chat-text">聊天消息</label>
     <textarea id="chat-text" name="text" aria-describedby="chat-help" maxlength="16000" rows="3" required></textarea>
     <div class="chat-actions">
-      <button type="button" id="bot-model-settings" hidden>模型设置</button>
-      <button type="button" id="bot-show-tasks" hidden>查看任务与计划</button>
       <button type="button" id="chat-plan">拟定计划</button>
       <button type="button" id="chat-refresh">刷新消息</button>
       <button type="submit" id="chat-send" class="primary">发送聊天</button>
     </div>
-  </form>
-</dialog>
-<dialog id="plan-destination" aria-labelledby="plan-destination-title">
-  <form id="plan-destination-form">
-    <h2 id="plan-destination-title">计划归到哪个项目？</h2>
-    <p class="muted">选择后才会打开计划表单；聊天不会切换或自动发给项目。</p>
-    <label>项目<select id="plan-project" required></select></label>
-    <div class="dialog-actions"><button id="cancel-plan-destination" type="button">取消</button>
-      <button class="primary" type="submit">继续拟计划</button></div>
   </form>
 </dialog>
 <noscript>此工作台需要启用 JavaScript。</noscript>

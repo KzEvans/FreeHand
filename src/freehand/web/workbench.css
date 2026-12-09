@@ -85,12 +85,12 @@
   padding: 8px 12px; border-radius: 8px; font-size: 12px; margin-bottom: 8px; text-align: left; }
 .draft-storage-status[hidden] { display: none; }
 :root { --user-font-size: 14px; }
-#input, #log .say, #log .user { font-size: var(--user-font-size); }
-:root[data-font="mono"] #input, :root[data-font="mono"] #log .say { font-family: ui-monospace, monospace; }
-:root[data-font="serif"] #input, :root[data-font="serif"] #log .say { font-family: Georgia, "Songti SC", serif; }
+:is(#input, .conversation-input), :is(#log, .conversation-log) .say, :is(#log, .conversation-log) .user { font-size: var(--user-font-size); }
+:root[data-font="mono"] :is(#input, .conversation-input), :root[data-font="mono"] :is(#log, .conversation-log) .say { font-family: ui-monospace, monospace; }
+:root[data-font="serif"] :is(#input, .conversation-input), :root[data-font="serif"] :is(#log, .conversation-log) .say { font-family: Georgia, "Songti SC", serif; }
 :root[data-density="compact"] #sessions .row { padding-top: 3px; padding-bottom: 3px; }
 :root[data-density="compact"] .workbench { gap: 8px; }
-:root[data-density="compact"] #log > .user, :root[data-density="compact"] #log > .assistant { margin-top: 14px; }
+:root[data-density="compact"] :is(#log, .conversation-log) > .user, :root[data-density="compact"] :is(#log, .conversation-log) > .assistant { margin-top: 14px; }
 @media (max-width: 600px) {
   .workbench .wb-row > .btn { flex-grow: 1; }
   #drawer-tools select { max-width: 140px; }

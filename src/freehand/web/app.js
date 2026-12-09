@@ -82,6 +82,7 @@ const activityGlyph = () => {
   return svg;
 };
 const desktop = window.freehandDesktop || null;
+const initialSessionHash = location.hash;    // explicit deep link, not a background history restore
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
 const view = {
   cwd: undefined, overview: null, session: null, state: null, stream: null, text: null, tool: null,
@@ -1225,10 +1226,10 @@ function sentFileList(files, remove) {
   }
   return list;
 }
-function userNode(ev) {
+function userNode(ev, textOnly = false) {
   const node = el("div", "you" + (ev.queued ? " queued" : ""));
   if (ev.queued) node.append(el("span", "tag", "Sent while the model worked"));
-  const message = splitMessageFiles(ev.text);
+  const message = textOnly ? {text: ev.text, files: []} : splitMessageFiles(ev.text);
   if (message.files.length) {
     node.classList.add("has-files");
     node.append(sentFileList(message.files));
@@ -1517,9 +1518,9 @@ function showPictures(pictures, at) {
   }, "picture").finally(() => cleanup());
 }
 
-function bindReplyImages(node) {
+function bindReplyImages(node, session = view.session) {
   for (const img of node.querySelectorAll("img.md-img:not([src])")) {
-    if (!view.session) { img.replaceWith(img.alt || img.dataset.path); continue; }
+    if (!session) { img.replaceWith(img.alt || img.dataset.path); continue; }
     img.loading = "lazy";
     img.title = img.dataset.path;
     img.tabIndex = 0;
@@ -1534,12 +1535,12 @@ function bindReplyImages(node) {
       fallback.dataset.alt = img.alt;
       img.replaceWith(fallback);
     }, { once: true });
-    img.src = authURL(`/api/sessions/${view.session}/file?path=${encodeURIComponent(img.dataset.path)}`);
+    img.src = authURL(`/api/sessions/${session}/file?path=${encodeURIComponent(img.dataset.path)}`);
   }
 }
 
-function fillSay(node, text) {
-  renderMarkdown(node, text);
+function fillSay(node, text, session = view.session) {
+  renderMarkdown(node, text, session);
   node.dataset.raw = text;
   node.querySelector(":scope > .copy-all")?.remove();
   const button = el("button", "copy-all act");
@@ -1551,7 +1552,7 @@ function fillSay(node, text) {
   node.prepend(button);
   return node;
 }
-const sayNode = (text, cls = "say") => fillSay(el("div", cls), text);
+const sayNode = (text, cls = "say", session = view.session) => fillSay(el("div", cls), text, session);
 
 function clockTime(ms) {
   const d = new Date(ms);
@@ -2013,11 +2014,11 @@ function drawHistory(history, busy = false) {
 }
 
 // Toolbars and images have state of their own: keep focus, loaded pixels and pending requests as tokens arrive.
-function renderMarkdown(node, text) {
+function renderMarkdown(node, text, session = view.session) {
   const selected = getSelection();
   if (!selected.isCollapsed && node.contains(selected.anchorNode)) {
     clearTimeout(node._renderTimer);
-    node._renderTimer = setTimeout(() => { if (node.isConnected) renderMarkdown(node, text); }, 200);
+    node._renderTimer = setTimeout(() => { if (node.isConnected) renderMarkdown(node, text, session); }, 200);
     return;
   }
   clearTimeout(node._renderTimer);
@@ -2056,7 +2057,7 @@ function renderMarkdown(node, text) {
   if (changed) node.append(changed);
   if (foot) node.append(foot);
   if (focus?.isConnected) focus.focus({ preventScroll: true });
-  bindReplyImages(node);
+  bindReplyImages(node, session);
 }
 
 // Keep a character at the same screen height when wrapping changes, not merely the old scrollTop in pixels.
@@ -2552,6 +2553,7 @@ function initPanelResize() {
 // One button: send; while the model works and the input is empty, stop. With something typed it sends that to the
 // model as it works (steering it where the service can, else for its next step).
 function drawSendButton() {
+  if (window.freehandBotConversation?.active) return window.freehandBotConversation.drawSend();
   const busy = Boolean(view.state && view.state.busy);
   const stopping = Boolean(busy && view.state && view.state.stopping);
   const typed = Boolean($("input").value.trim() || view.images.length || view.files.length
@@ -3261,7 +3263,7 @@ const NEEDS_MODEL = "Connect a model to send this. Your message stays here until
 
 // *still*: the same page drawn again in place (after Settings changed), not a new session arriving: it does not write
 // itself again
-function welcome(still = false) {
+function welcome(still = false, mainBot = false) {
   const box = el("div", "welcome");
   const brand = el("div", "welcome-brand");
   for (const theme of ["light", "dark"]) {
@@ -3271,8 +3273,8 @@ function welcome(still = false) {
     brand.append(logo);
   }
   box.append(brand);
-  const ready = !view.overview || view.overview.ready;
-  if (ready && $("notice").querySelector("[data-needs-model]")) notice("");   // connected: said and done
+  const ready = mainBot || !view.overview || view.overview.ready;
+  if (!mainBot && ready && $("notice").querySelector("[data-needs-model]")) notice("");   // connected: said and done
   if (!ready) {
     box.append(el("h2", "welcome-title", "Welcome to Freehand"));
     // the services as Models offers them, each with its brand; one opens Models on adding it
@@ -3309,6 +3311,10 @@ function welcome(still = false) {
   title.append(lettering);
   box.append(title);
   if (!still) window.freehandWelcomeMotion?.(box);
+  if (mainBot) {
+    box.append(el("p", "welcome-description", "One conversation across all your projects."));
+    return box;
+  }
   if (view.overview) {                                // the next session's project, or its own persistent folder
     const where = el("button", "chip where");
     where.type = "button";
@@ -3528,7 +3534,8 @@ function clearSession(loading = false) {
 
 // carry: the session is being made for what is in the input (picking a model, sending): the text and the images
 // stay where they are, instead of the input showing the new session's empty draft
-async function openSession(id, carry = false) {
+async function openSession(id, carry = false, restoring = false) {
+  if (!restoring && id !== view.session) window.dispatchEvent?.(new Event("freehand-open-session"));
   window.freehandSuggestions?.leave();
   const focusStart = typeof document === "undefined" ? null : document.activeElement;
   const load = stopListening();
@@ -3563,7 +3570,8 @@ async function openSession(id, carry = false) {
   }
   markSeen(id);
   keep("freehand.lastSession", id);
-  if (location.hash !== `#${id}`) history.pushState(null, "", `#${id}`);    // Back goes to the one before
+  if ((!window.freehandCurrentPane || window.freehandCurrentPane() === "sessions") && location.hash !== `#${id}`)
+    history.pushState(null, "", `#${id}`);    // Back goes to the one before
   setState(null);
   drawHistory(data.history, atWork(data.state));
   setState(data.state);
@@ -3740,9 +3748,13 @@ function setInput(text, caret = text.length) {
   input.setSelectionRange(caret, caret);
 }
 
+function fitComposerInput(field) {
+  field.style.height = "auto";
+  field.style.height = `${Math.min(field.scrollHeight, innerHeight * 0.4)}px`;
+}
+
 function grow() {
-  input.style.height = "auto";
-  input.style.height = `${Math.min(input.scrollHeight, innerHeight * 0.4)}px`;
+  fitComposerInput(input);
   $("composer").classList.toggle("shell", input.value.startsWith("!"));
   drawSendButton();
   keepDraft();
@@ -5870,7 +5882,10 @@ if (desktop) document.documentElement.classList.add("desktop", desktop.platform 
 // Safari/WebKit can emit keyCode 229 with isComposing === false when confirming an IME candidate.
 const composing = (event) => Boolean(event.isComposing || event.keyCode === 229);
 
-$("composer").addEventListener("submit", (event) => { event.preventDefault(); send(); });
+$("composer").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (window.freehandBotConversation?.active) window.freehandBotConversation.send(); else send();
+});
 input.addEventListener("input", () => {
   if (view.settingInput) return;
   window.freehandSuggestions?.editing();
@@ -5930,6 +5945,7 @@ let dragDepth = 0;
 document.addEventListener("dragenter", (event) => {
   if (!carriesFiles(event)) return;
   event.preventDefault();
+  if (window.freehandBotConversation?.active) return;   // main Bot is text-only, never attach to the hidden session
   dragDepth += 1;
   $("composer").classList.add("drop");
 });
@@ -5944,6 +5960,7 @@ document.addEventListener("drop", (event) => {
   event.preventDefault();                             // never let the window navigate to the file
   dragDepth = 0;
   $("composer").classList.remove("drop");
+  if (window.freehandBotConversation?.active) { window.freehandBotConversation.textOnlyNotice(); return; }
   attach([...event.dataTransfer.files], event.shiftKey);    // with Shift, in the desktop app: their paths
   input.focus();
 });
@@ -5958,6 +5975,7 @@ const stop = () => {
   });
 };
 $("send").addEventListener("click", (event) => {
+  if (window.freehandBotConversation?.active) return;    // the shared form submits the visible conversation
   if (!$("send").classList.contains("stop")) { setTimeout(() => input.focus()); return; }   // the form sends
   event.preventDefault();
   // the second click of a double click, or one just after sending, would stop the turn it has just started
@@ -6067,7 +6085,7 @@ for (const node of [log, $("drawer-body")]) {
 log.addEventListener("scroll", followScroll);
 initPanelResize();
 conversationTimeline(log, () => { view.stuck = false; syncLatest(); });
-for (const node of [log, $("drawer-body")]) node.addEventListener("click", (event) => {
+for (const node of [log, $("bot-log"), $("drawer-body")].filter(Boolean)) node.addEventListener("click", (event) => {
   const button = event.target.closest("[data-copy], [data-wrap]");
   if (!button) return;
   const block = button.closest(".code");
@@ -6189,7 +6207,7 @@ document.addEventListener("keydown", (event) => {
   const typing = pressable ? event.key !== " " : !takesKeys(active);
   if (!mod && !event.altKey && !dialog.open && !active?.closest(".pop") && typing
       && (event.key.length === 1 || event.keyCode === 229)) {
-    input.focus();                                    // the key itself then lands in the input
+    (window.freehandBotConversation?.active ? $("bot-input") : input).focus();  // type into the visible draft
     return;
   }
   if (composing(event)) return;                       // Esc that ends a composition (pinyin, kana) stops nothing
@@ -6198,6 +6216,7 @@ document.addEventListener("keydown", (event) => {
     else if (!$("findbar").hidden) closeFind();
     else if (app.classList.contains("nav") && sideOver()) { app.classList.remove("nav"); drawSideButtons(); }
     else if (view.drawer) closeDrawer();
+    else if (window.freehandBotConversation?.active) return;  // never interrupt the hidden session
     else if (view.shelling) api(at("interrupt"), {}).catch(() => {});
     else if (view.state && view.state.busy) stop();
   } else if (dialog.open) {
@@ -6228,11 +6247,12 @@ document.addEventListener("keydown", (event) => {
 // The desktop app has no find of its own; the browser's does not open folded work. Matches are marked with the CSS
 // highlight API, so the page itself is not changed, and a match in folded work opens its fold.
 const finder = { ranges: [], at: -1 };
+const readingLog = () => window.freehandBotConversation?.active ? $("bot-log") : log;
 function findMatches() {
   const q = $("findtext").value.toLowerCase();
   finder.ranges = [];
   if (q) {
-    const walk = document.createTreeWalker(log, NodeFilter.SHOW_TEXT);
+    const walk = document.createTreeWalker(readingLog(), NodeFilter.SHOW_TEXT);
     for (let node = walk.nextNode(); node; node = walk.nextNode()) {
       const text = node.data.toLowerCase();
       for (let i = text.indexOf(q); i >= 0; i = text.indexOf(q, i + q.length)) {
@@ -6256,7 +6276,7 @@ function showMatch() {
   $("findcount").textContent = !$("findtext").value ? "" : here ? `${finder.at + 1} of ${finder.ranges.length}`
     : "none";
   if (!here) return;
-  for (let n = here.startContainer.parentElement; n && n !== log; n = n.parentElement) {
+  for (let n = here.startContainer.parentElement; n && n !== readingLog(); n = n.parentElement) {
     if (n.tagName === "DETAILS" && !n.open) n.open = true;
   }
   // A match can sit deep inside command output, itself inside the bounded work panel. Centre the text, not
@@ -6271,10 +6291,9 @@ function showMatch() {
     if (/auto|scroll/.test(style.overflowX) && n.scrollWidth > n.clientWidth) {
       n.scrollLeft += rect.left + rect.width / 2 - box.left - n.clientLeft - n.clientWidth / 2;
     }
-    if (n === log) break;
+    if (n === readingLog()) break;
   }
-  view.stuck = false;
-  syncLatest();
+  if (readingLog() === log) { view.stuck = false; syncLatest(); }
 }
 function stepMatch(by) {
   if (!finder.ranges.length) return findMatches();
@@ -6291,7 +6310,7 @@ function closeFind() {
   $("findbar").hidden = true;
   finder.ranges = [];
   if (window.CSS && CSS.highlights) { CSS.highlights.delete("find"); CSS.highlights.delete("find-here"); }
-  input.focus();
+  (window.freehandBotConversation?.active ? $("bot-input") : input).focus();
 }
 $("findtext").addEventListener("input", () => { finder.at = 0; findMatches(); });
 $("findtext").addEventListener("keydown", (event) => {
@@ -6317,7 +6336,7 @@ if (desktop && desktop.onCommand) {                   // the application menu's 
           && !document.querySelector("dialog.stacked[open]")) dialog.focus();
       return;
     }
-    if (name === "new") clearSession();
+    if (name === "new") { window.dispatchEvent?.(new Event("freehand-open-session")); clearSession(); }
     else if (name === "settings") openSettings();
     else if (name === "find") commandPalette();
     else if (name === "findtext") openFind();
@@ -6356,7 +6375,7 @@ window.addEventListener("hashchange", () => {
     await loadOverview(folder).catch(() => loadOverview(desktop ? null : undefined));
     if (sessionLoad !== initialLoad || view.session) {
       // Navigation may still be loading; startup must not cancel the person's selection.
-    } else if (wanted) await openSession(wanted).catch(missing); else clearSession(true);
+    } else if (wanted) await openSession(wanted, false, true).catch(missing); else clearSession(true);
     // The overview makes the controls usable; a slow settings response must not reset them afterwards.
     const initialNotify = (await api(withCwd("/api/settings")).catch(() => ({ values: {} }))).values.notify;
     if (view.notify === undefined) view.notify = initialNotify;

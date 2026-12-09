@@ -229,35 +229,31 @@ dialog::backdrop { background: #111a1688; }
   background: var(--paper); border: 1px solid var(--line); border-radius: .4rem; padding: .6rem;
 }
 
-/* When mounted in Freehand, the host keeps the only logo and navigation. Its theme supplies the palette. */
-:root[data-embedded] .top { padding: .5rem 1rem; }
-:root[data-embedded] .top .brand, :root[data-embedded] .top .slash,
-:root[data-embedded] .top .mode, :root[data-embedded] footer { display: none; }
-:root[data-embedded] main { width: 100%; padding-inline: clamp(.75rem,2.5vw,2rem); }
-:root[data-embedded] .mast { padding: 1rem 0; }
-:root[data-embedded] h1 { font-size: 1.5rem; }
-:root[data-embedded] .panel { border-radius: .75rem; }
-:root[data-embedded] .panel-head { padding-top: .8rem; }
-
-/* Separate destinations share the project picker; only Bot shows the conversation composer. */
-:root[data-pane="bot"] .mast .kicker, :root[data-pane="bot"] #subtitle { display: none; }
-:root[data-pane="bot"] .mast, :root[data-pane="bot"] #notice, #bot-pane {
-  width: min(100%, 52rem); margin-inline: auto;
-}
-#bot-empty { min-height: 12rem; }
-#bot-pane #chat-dialog[open] {
-  position: static; width: 100%; max-height: none; margin: 0;
-  padding: 0 0 1rem; border: 0; border-radius: 0; background: transparent; box-shadow: none;
-}
-#bot-pane .chat-head .kicker { display: none; }
-#bot-pane #chat-title { font-size: 1rem; }
-#bot-pane #chat-scroll { height: clamp(10rem, calc(100dvh - 21rem), 42rem); }
-#bot-pane #chat-text { padding: .65rem .8rem; border-radius: .75rem; }
-
-.index-rows { padding: 0 1rem 1rem; }
-.index-entry { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem .9rem; padding: .75rem 0;
-  border-top: 1px solid var(--line); overflow-wrap: anywhere; }
-.index-entry button { background: transparent; text-align: left; }
-.index-entry span { font-size: .83rem; }
-.index-projects { display: flex; flex-wrap: wrap; gap: .4rem; padding: .2rem 0 .75rem; }
-#plan-destination label { display: grid; margin-top: .8rem; gap: .4rem; }
+/* Standalone /hybrid.html keeps its project toolbar. Embedded pages share the native shell's
+   one-line heading and neutral surfaces: no second logo, sync indicator, refresh bar or card frame. */
+:root[data-embedded] :is(.top, footer, .kicker) { display: none; }
+:root[data-embedded] body { background: var(--paper); }
+:root[data-embedded] main { width: 100%; margin: 0; padding: 18px clamp(14px, 3.6vw, 36px) 32px; }
+:root[data-embedded] .mast { padding: 0 0 18px; }
+:root[data-embedded] h1 { font-size: 1.15rem; font-weight: 550; letter-spacing: -.02em; }
+:root[data-embedded] .panel { border: 0; background: transparent; box-shadow: none; border-radius: 0; }
+:root[data-embedded] .panel-head { padding: 0 0 12px; background: none; }
+:root[data-embedded] #global-index { max-width: 760px; margin-inline: auto; }
+:root[data-embedded] #global-index .panel-head { border: 0; align-items: center; gap: 12px; min-height: 34px; }
+:root[data-embedded] #index-title { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap; }
+:root[data-embedded] #index-help { font-size: 13px; font-weight: 400; line-height: 1.55; }
+:root[data-embedded] #index-new-project { flex: none; padding: 5px 9px; background: none; border: 1px solid var(--line);
+  color: var(--ink); font-size: 12px; font-weight: 500; box-shadow: none; border-radius: 7px; }
+:root[data-embedded] #index-new-project:hover { background: var(--quiet); }
+.index-rows { padding: 0 0 1rem; }
+.index-entry { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 12px; padding: 11px 2px;
+  border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.index-entry strong { font-size: 14px; font-weight: 550; }
+.index-entry button { min-width: 0; background: transparent; border: 0; padding: 2px 4px; margin-left: -4px;
+  color: var(--ink); box-shadow: none; font-size: 14px; font-weight: 500; border-radius: 5px; text-align: left; }
+.index-entry button:hover, .index-projects button:hover { background: var(--quiet); }
+.index-entry span, .index-rows > p { font-size: 12.5px; color: var(--muted); }
+.index-projects { display: flex; flex-wrap: wrap; gap: .3rem; padding: 0 0 12px; }
+.index-projects button { font-size: 12.5px; font-weight: 450; color: var(--muted); background: transparent;
+  border: 1px solid var(--line); padding: 3px 8px; border-radius: 7px; box-shadow: none; }

@@ -528,13 +528,30 @@
     [/^Not written yet\. Write (.+) and the model reads it at the start of every conversation\.$/,
       "尚未创建。写好 $1 后，模型会在每个会话开始时读取。"],
   );
+  Object.assign(zh, {
+    "Main Bot conversation": "主 Bot 对话", "Message the main Bot": "给主 Bot 发消息",
+    "Bot actions": "Bot 操作", "Draft a plan…": "拟定计划…", "Model settings…": "模型设置…",
+    "One conversation across all your projects.": "同一个主 Bot，不分项目。",
+    "Enter sends · Shift+Enter new line": "Enter 发送 · Shift+Enter 换行", "Earlier messages": "更早的消息",
+    "Reasoning effort": "思考程度", "Runtime": "运行时", "Runtime default": "跟随运行时默认",
+    "Automatic": "自动选择", "Not verified on this device": "尚未在本机核验",
+    "Subscription only · Fast off": "仅订阅额度 · Fast 关闭",
+    "Choose a project": "选择项目", "Only the current draft will go into the plan form. Nothing is submitted yet.": "只把当前输入框的草稿带入计划表单，此步不会提交。",
+    "Create a project before drafting a plan. Your Bot conversation stays here.": "先创建一个项目作为计划归属。你的 Bot 对话会留在这里。",
+    "Create a project…": "创建项目…", "Try again": "重试", "Retry when ready": "有额度后重试",
+    "Waiting for a reply…": "等待回复…", "Writing a reply…": "正在回复…", "Waiting for quota": "等待额度",
+    "Needs your input": "需要你确认", "Reply failed": "回复失败", "Waiting for the runtime": "等待运行时",
+    "The main Bot accepts text. Use a session for files.": "主 Bot 只接收文字。如需操作文件，请使用 Session。",
+    "Messages can contain up to 12,000 characters.": "消息最多可包含 12,000 个字符。",
+    "Choose an available runtime or model before sending.": "原先的模型配置已不可用，请重新选择运行时或模型后再发送。",
+  });
   const originals = new WeakMap();
   let language = "en", scheduled = false;
   // the conversation itself is never translated, only the chrome around it (the welcome page, the folded work's
   // summaries, the footers of replies)
-  const excluded = "#log .say,#log .you,#log .step,code,pre,.math,textarea,.file-name,.commit-row,"
+  const excluded = "#log .say,#log .you,#log .step,#bot-log .say,#bot-log .you .text,code,pre,.math,textarea,.file-name,.commit-row,"
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
-  const roots = "#side,#head,#project-workbench,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
+  const roots = "#bot-log .welcome,#bot-log .bot-turn-state,#bot-older,#side,#head,#project-workbench,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
     + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
   function update() {

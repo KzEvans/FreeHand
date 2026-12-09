@@ -30,14 +30,14 @@
       </span>
     </div>
     <nav class="primary-nav" aria-label="Navigation">
-      <button id="open-project-bot" class="nav-action" type="button" aria-controls="project-workbench" hidden>
+      <button id="open-project-bot" class="nav-action" type="button" aria-controls="bot-log composer" hidden>
         <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v11H9l-5 4zM8 10h8"/></svg>
         <span>Bot Chat</span></button>
       <button id="show-conversations" class="nav-action" type="button" aria-controls="log" hidden>
         <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5h14v10H9l-4 4zM9 9h6"/></svg>
-        <span>Conversations</span></button>
+        <span class="raw" lang="en">Sessions</span></button>
       <button id="open-project-workbench" class="nav-action" type="button" aria-controls="project-workbench" hidden>
         <svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"
              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 6 1.5 1.5L8 5m-4 7 1.5 1.5L8 11m-4 7 1.5 1.5L8 17m3-11h9m-9 6h9m-9 6h9"/></svg>
@@ -51,7 +51,7 @@
              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m2-14a3 3 0 0 1 0 6m1 2a4 4 0 0 1 3 4v2"/></svg>
         <span>Members</span></button>
     </nav>
-    <nav class="primary-nav" aria-label="Conversation actions">
+    <nav class="primary-nav session-actions" aria-label="Conversation actions">
       <button id="new" class="new" type="button" aria-current="page"><span>New conversation</span>
         <kbd data-key="N"></kbd></button>
       <button id="quick" class="nav-action" type="button" title="Quick switcher" aria-label="Quick switcher"></button>
@@ -67,7 +67,7 @@
         <div id="pinned-list"></div>
       </section>
       <section id="conversations" aria-labelledby="conversations-heading">
-        <div class="side-head"><h2 id="conversations-heading">Conversations</h2>
+        <div class="side-head"><h2 id="conversations-heading">Sessions</h2>
           <span class="side-tools">
             <button id="new-conversation" class="icon" type="button" title="New conversation without a project"
                     aria-label="New conversation"></button>
@@ -106,7 +106,6 @@
       <div id="project-workbench-heading" class="head-context" hidden>
         <h1 id="project-workbench-title">Tasks</h1>
       </div>
-      <button id="close-project-workbench" class="chip" type="button" hidden>Back to conversation</button>
       <div class="head-tools">
         <button id="more" class="icon" type="button" title="Session menu" aria-label="Session menu"
                 aria-haspopup="menu" disabled></button>
@@ -132,18 +131,22 @@
       <button id="findclose" class="icon" type="button" aria-label="Close">✕</button>
     </div>
     <!-- not a live region: a reply streams into it a few words at a time; #announce says when it is done -->
-    <div id="log"></div>
+    <div id="log" class="conversation-log"></div>
+    <div id="bot-log" class="conversation-log" role="region" aria-label="Main Bot conversation" hidden></div>
     <div id="announce" class="sr" role="status" aria-live="polite"></div>
     <div id="dock">
       <button id="latest" class="chip" type="button" hidden>Back to latest ↓</button>
       <section id="outbox" aria-label="Waiting messages" hidden></section>
       <div id="notice" hidden></div>
       <div id="popup" class="menu" role="listbox" aria-label="Suggestions" hidden></div>
+      <div id="bot-notice" role="status" hidden></div>
       <form id="composer" autocomplete="off">
         <div id="thumbs" hidden></div>
         <div id="input-wrap">
-        <textarea id="input" rows="1" placeholder="Ask anything, or describe a task" aria-label="Message to the model"
+        <textarea id="input" class="conversation-input" rows="1" placeholder="Ask anything, or describe a task" aria-label="Message to the model"
                   autofocus></textarea>
+          <textarea id="bot-input" class="conversation-input" rows="1" maxlength="12000"
+                    placeholder="Message the main Bot" aria-label="Message the main Bot" hidden></textarea>
           <div id="next-question" role="note" aria-label="Suggested next message" hidden>
             <span id="next-question-text"></span><kbd aria-hidden="true">Tab</kbd>
           </div>
@@ -151,12 +154,15 @@
         <div class="bar">
           <button id="attach" class="icon" type="button" title="Add images or files (or paste, or drop them here)"
                   aria-label="Attach images or files"></button>
+          <button id="bot-actions" class="icon" type="button" title="Bot actions" aria-label="Bot actions" aria-haspopup="menu" hidden></button>
           <span class="grow"></span>
           <button id="model" class="chip" type="button" title="Model and reasoning effort" hidden></button>
+          <button id="bot-model" class="chip" type="button" title="Model and reasoning effort" aria-haspopup="menu" hidden></button>
           <button id="send" class="round" type="submit" title="Send (Enter)"></button>
         </div>
       </form>
       <div id="hint"></div>
+      <div id="bot-hint" hidden>Enter sends · Shift+Enter new line</div>
     </div>
   </main>
 
@@ -181,6 +187,7 @@
 <script src="/workbench.js"></script>
 <script src="/terminal.js"></script>
 <script src="/panels.js"></script>
+<script src="/bot-conversation.js"></script>
 <script src="/hybrid-shell.js"></script>
 </body>
 </html>
