@@ -129,7 +129,7 @@ def ensure(cwd: Path) -> dict[str, Any]:
 def serve(cwd: Path) -> int:
     """Run as the background server: say where in web.json (readable by this account only), end when idle."""
     from freehand import __version__, server
-    httpd, hub = server.make_server(cwd, 0)
+    httpd, hub = server.make_server(cwd, 0, hybrid=os.environ.get("FREEHAND_DESKTOP_HYBRID") == "1")
     build = build_id()
     hub.build = build
     state = {"url": server.address(httpd, hub), "token": hub.token, "pid": os.getpid(), "build": build,

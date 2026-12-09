@@ -25,6 +25,10 @@ def attachments(tmp_path, isolated_home, page):
     """.replace("PREFIX", json.dumps(PREFIX))
     httpd, hub = e2e.serve(tmp_path, model.url, page, before=stub)
     try:
+        # The desktop starts on the text-only main Bot; these cases exercise the native Session uploader.
+        page.wait_for("document.getElementById('show-conversations')?.checkVisibility()")
+        click(page, "#show-conversations")
+        page.wait_for("document.getElementById('input').checkVisibility()")
         yield page, model
         assert not page.exceptions
     finally:

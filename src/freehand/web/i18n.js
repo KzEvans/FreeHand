@@ -41,6 +41,12 @@
     "Ask anything, or describe a task": "问个问题，或描述你想完成的任务",
     "Each conversation has its own local folder": "每个会话都有自己的本地工作目录",
     "General": "通用", "Tools & connections": "工具与连接", "Workspace & data": "工作区与数据",
+    "Bot Chat": "Bot 聊天", "Task Overview": "任务全景", "Library": "资料库", "Members": "成员",
+    "Conversation actions": "会话操作", "Tasks": "任务", "Project workbench": "项目工作台", "Enable workbench": "启用工作台",
+    "Back to conversation": "返回会话", "Project workspace": "项目工作区",
+    "Checking this local Freehand service…": "正在检查本地 Freehand 服务…",
+    "Enable the Bot and project tasks in this local service. Your conversation stays here.":
+      "在本地服务中启用 Bot 和项目任务。原有会话不受影响。",
     "Application": "应用", "Settings sections": "设置分类", "Settings section": "设置分类",
     "Close settings": "关闭设置", "Workspace": "工作区", "Workspace tools": "工作区工具",
     "Workspace overview": "工作区总览", "Hide terminal": "隐藏终端",
@@ -56,6 +62,13 @@
     "No project": "无项目", "New session": "新建会话", "New conversation": "新建会话", "Projects": "项目",
     "Conversations": "会话", "Go anywhere": "快速跳转", "Search sessions": "搜索会话", "Quick switcher": "快速切换",
     "Files": "文件", "Git": "Git", "Terminal": "终端", "Activity": "活动", "More…": "更多…",
+    "Project workbench": "项目工作台", "Back to conversation": "返回会话",
+    "Enable workbench": "启用项目工作台", "Project tasks and automation": "项目任务与自动编排",
+    "Checking this local Freehand service…": "正在检查本机 Freehand 服务…",
+    "Enable project tasks and automation in this local service. Your conversation stays here.":
+      "为当前本机服务启用项目任务与自动编排。原会话不会刷新。",
+    "Project workbench is unavailable in this local service.": "当前本机服务不支持项目工作台。",
+    "The local service did not enable the workbench.": "本机服务未能启用项目工作台。",
     "Loading…": "加载中…", "Try again": "重试", "Workbench": "工作台", "Working files": "工作文件",
     "Conversation data": "会话数据", "All files": "全部文件", "Changed files": "改动文件", "Name": "名称",
     "Recently modified": "最近修改", "Folder": "文件夹", "Editor": "编辑器", "Save as…": "另存为…",
@@ -515,13 +528,30 @@
     [/^Not written yet\. Write (.+) and the model reads it at the start of every conversation\.$/,
       "尚未创建。写好 $1 后，模型会在每个会话开始时读取。"],
   );
+  Object.assign(zh, {
+    "Main Bot conversation": "主 Bot 对话", "Message the main Bot": "给主 Bot 发消息",
+    "Bot actions": "Bot 操作", "Draft a plan…": "拟定计划…", "Model settings…": "模型设置…",
+    "One conversation across all your projects.": "同一个主 Bot，不分项目。",
+    "Enter sends · Shift+Enter new line": "Enter 发送 · Shift+Enter 换行", "Earlier messages": "更早的消息",
+    "Reasoning effort": "思考程度", "Runtime": "运行时", "Runtime default": "跟随运行时默认",
+    "Automatic": "自动选择", "Not verified on this device": "尚未在本机核验",
+    "Subscription only · Fast off": "仅订阅额度 · Fast 关闭",
+    "Choose a project": "选择项目", "Only the current draft will go into the plan form. Nothing is submitted yet.": "只把当前输入框的草稿带入计划表单，此步不会提交。",
+    "Create a project before drafting a plan. Your Bot conversation stays here.": "先创建一个项目作为计划归属。你的 Bot 对话会留在这里。",
+    "Create a project…": "创建项目…", "Try again": "重试", "Retry when ready": "有额度后重试",
+    "Waiting for a reply…": "等待回复…", "Writing a reply…": "正在回复…", "Waiting for quota": "等待额度",
+    "Needs your input": "需要你确认", "Reply failed": "回复失败", "Waiting for the runtime": "等待运行时",
+    "The main Bot accepts text. Use a session for files.": "主 Bot 只接收文字。如需操作文件，请使用 Session。",
+    "Messages can contain up to 12,000 characters.": "消息最多可包含 12,000 个字符。",
+    "Choose an available runtime or model before sending.": "原先的模型配置已不可用，请重新选择运行时或模型后再发送。",
+  });
   const originals = new WeakMap();
   let language = "en", scheduled = false;
   // the conversation itself is never translated, only the chrome around it (the welcome page, the folded work's
   // summaries, the footers of replies)
-  const excluded = "#log .say,#log .you,#log .step,code,pre,.math,textarea,.file-name,.commit-row,"
+  const excluded = "#log .say,#log .you,#log .step,#bot-log .say,#bot-log .you .text,code,pre,.math,textarea,.file-name,.commit-row,"
     + ".palette-option,#title,.terminal-screen,.d-body,.diagnostic,.model-status,#next-question-text,.raw";
-  const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
+  const roots = "#bot-log .welcome,#bot-log .bot-turn-state,#bot-older,#side,#head,#project-workbench,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
     + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
   function update() {

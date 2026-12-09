@@ -1316,6 +1316,95 @@
       };
       // a model as people say it (Claude Opus 5.5), with the gateway's word for where it comes from (acme);
       // the exact ID stays in the tooltip and in what is saved
+      const subscriptions = [
+        {id:"claude", name:"Claude Code", brand:"anthropic", login:"claude auth login",
+          hint:tr("Existing official CLI · status only", "官方 CLI · 查看本机订阅登录状态"),
+          url:"https://code.claude.com/docs/en/legal-and-compliance"},
+        {id:"agy", name:"Gemini · Antigravity CLI", brand:"gemini", login:"agy acp --login",
+          hint:tr("Google AI Pro · supervised tasks", "Google AI Pro · 手动启动的任务"),
+          url:"https://antigravity.google/docs/cli/acp/"},
+      ];
+      const subState = (s) => {
+        if (!s) return tr("Not checked", "尚未检测");
+        if (!s.installed) return tr("CLI not found", "未找到 CLI");
+        if (!s.login_detected) return tr("Login not verified", "未确认订阅登录");
+        return tr("Official CLI sign-in detected", "已检测到官方 CLI 登录");
+      };
+      const subscriptionTile = (entry) => {
+        const tile = el("button", "service-tile"), words = el("span", "words");
+        tile.type = "button"; tile.dataset.subscription = entry.id;
+        words.append(el("b", "", entry.name), el("span", "", entry.hint));
+        tile.append(entry.id === "claude" ? brandTile([], "C") : serviceTile(entry.brand, entry.name[0]), words);
+        tile.addEventListener("click", () => { modelsView.adding = "subscription:" + entry.id; draw(); });
+        return tile;
+      };
+      const subscriptionDetail = (entry) => {
+        const nodes = [], status = el("div", "card"), details = el("div", "what");
+        status.setAttribute("role", "status"); status.dataset.subscriptionStatus = entry.id; status.append(details);
+        const show = (s) => {
+          details.replaceChildren(el("b", "", subState(s)));
+          if (!s) {
+            details.append(el("span", "", tr("Check the official CLI on this computer. This does not send a prompt.",
+              "检测这台电脑上的官方 CLI。不会向模型发送消息。")));
+            return;
+          }
+          if (s.version) details.append(el("span", "", "CLI " + s.version));
+          if (!s.login_detected) {
+            const reasons = {
+              "Official CLI not installed": tr("Install the official CLI first.", "请先安装官方 CLI。"),
+              "Unsupported or unverified CLI version": tr("Update the official CLI and check again.", "请更新官方 CLI，再次检测。"),
+              "No verified Claude subscription login": tr("Use a Claude subscription login, not an API key.", "请使用 Claude 订阅登录，不是 API 密钥。"),
+              "Explicit local Google subscription configuration required": tr("Use personal Google sign-in, not a Cloud or custom endpoint.", "请选个人 Google 账号登录，不是 Cloud 或自定义服务。"),
+            };
+            details.append(el("span", "", reasons[s.reason] || s.reason));
+          } else {
+            if (entry.id === "agy" || !s.individual) details.append(el("span", "", tr(
+              "This check does not verify your paid plan tier.", "此次检测不能确认你的付费订阅档位。")));
+            details.append(el("span", "", s.quota_reported ? tr("The CLI returned quota information.", "CLI 已返回额度信息。")
+              : tr("Sign-in does not establish remaining quota.", "订阅登录不代表已确认剩余额度。")));
+          }
+          details.append(el("span", "", s.policy_configured
+            ? tr("Local subscription policy configured. Each run still checks budget and eligibility.",
+              "已配置本机订阅策略。执行前仍需核对额度和可用条件。")
+            : tr("Billing policy not configured. Verify the subscription, extra-credit settings and quota in the local configuration before running.",
+              "尚未配置本机扣费保护。运行前需在本机配置中核实订阅、额外扣费选项及额度。")));
+          if (s.settings_path) details.append(el("code", "raw", s.settings_path),
+            button(tr("Copy configuration path", "复制配置路径"), () => copy(s.settings_path)));
+        };
+        const selected = modelsView.subscriptionResults?.[entry.id];
+        show(selected);
+        const check = button(tr("Check local connection", "检测本机连接"), async () => {
+          details.textContent = tr("Checking the official CLI…", "正在检测官方 CLI…");
+          try {
+            const s = await api("/api/subscription-connection", {runtime:entry.id, action:"check"});
+            (modelsView.subscriptionResults ||= {})[entry.id] = s;
+            show(s);
+          } catch (err) { details.textContent = err.message; }
+        }, "ink");
+        check.dataset.subscriptionCheck = entry.id;
+        const back = button(tr("Back to Models", "返回模型"), () => { modelsView.adding = "pick"; draw(); }, "quiet-btn back-link");
+        const link = el("a", "", entry.id === "claude" ? tr("Anthropic authentication terms", "Anthropic 官方认证说明")
+          : tr("Official setup guide", "官方配置指南"));
+        link.href = entry.url; link.target = "_blank"; link.rel = "noopener noreferrer";
+        const command = el("code", "raw", entry.login);
+        const login = button(tr("Sign in with Terminal", "在终端登录"), async () => {
+          await api("/api/subscription-connection", {runtime:entry.id, action:"login"});
+          details.textContent = tr("Complete sign-in in Terminal, then check the connection here.", "在系统终端完成官方登录后，回到这里检测。");
+        });
+        login.dataset.subscriptionLogin = entry.id;
+        const isMac = /Mac/i.test(navigator.platform || "");
+        nodes.push(back, heading(entry.name), text(entry.hint),
+          text(entry.id === "claude" ? tr(
+            "Check an independently installed Claude Code CLI. This app does not offer Claude.ai sign-in or a Claude Pro credential proxy. For an embedded app connection, use the separate Anthropic API option (billed separately).",
+            "这里只检测独立安装的官方 Claude Code。本应用不提供 Claude.ai 登录或代转 Claude Pro 凭据。若要接入应用自己的模型服务，可另选 Anthropic API（单独计费）。")
+            : tr("Reuse the official CLI subscription for manually started tasks. This does not replace the ordinary chat provider or enable automatic dispatch.",
+              "在手动启动的任务中复用官方 CLI 订阅，不替换普通会话的服务，也不会开启自动分派。")),
+          status, actions("", check), card(tr("Sign-in command", "登录命令"),
+            tr("Use your own terminal for credentials.", "请在系统终端或官方页面完成认证。"), command,
+            button(tr("Copy command", "复制命令"), () => copy(entry.login)), ...(isMac && entry.id === "agy" ? [login] : [])),
+          actions("", link));
+        return nodes;
+      };
       const modelOf = (p) => p.config.model || p.default_model || "";
       const nameOf = (id) => id ? [modelLabel(id), modelSource(id)].filter(Boolean).join(" · ") : "";
       const signs = (p) => p.config.provider === "copilot" || p.config.auth === "chatgpt"
@@ -1362,6 +1451,8 @@
           add.prepend(icon("plus"));
           nodes.push(heading(tr("Your connections", "你的连接"), add));
           for (const p of data.items) nodes.push(...row(p, p.id === data.active));
+          const subs = el("div", "service-grid"); subs.append(...subscriptions.map(subscriptionTile));
+          nodes.push(heading(tr("CLI subscriptions", "CLI 订阅连接")), subs);
         }
         body.replaceChildren(...nodes);
       };
@@ -1702,6 +1793,7 @@
           nodes.push(heading(tr("Add a connection", "添加连接"), ...(cancel ? [cancel] : [])),
             text(tr("Choose the service you have an account with.", "选择你有账户的服务。")));
           const grid = el("div", "service-grid");
+          grid.append(...subscriptions.map(subscriptionTile));
           for (const preset of ordered) {
             const tile = el("button", "service-tile");
             tile.type = "button";
@@ -1723,6 +1815,8 @@
           nodes.push(grid);
           return nodes;
         }
+        const subscription = subscriptions.find((p) => "subscription:" + p.id === modelsView.adding);
+        if (subscription) return subscriptionDetail(subscription);
         const preset = data.presets.find((p) => p.id === modelsView.adding);
         const back = button(tr("Other services", "选择其他服务"), () => { modelsView.adding = "pick"; draw(); },
           "quiet-btn back-link");

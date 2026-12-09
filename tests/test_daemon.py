@@ -97,3 +97,17 @@ def test_a_refused_shutdown_never_starts_a_second_server(tmp_path, monkeypatch, 
         with pytest.raises(urllib.error.HTTPError) as error:
             daemon.ensure(tmp_path)
         assert error.value.code == status
+
+
+def test_desktop_daemon_exposes_main_bot_on_first_start(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_DESKTOP_HYBRID", "1")
+    first = daemon.ensure(tmp_path)
+    state = daemon.read_state()
+    try:
+        assert first["reused"] is False
+        assert daemon._call(state, "/api/hybrid-status") == {"enabled": True}
+        assert daemon._call(state, "/api/hybrid/main-chat") == {"messages": [], "has_more": False}
+        assert daemon._call(state, "/api/hybrid/projects") == {"projects": []}
+        assert daemon.ensure(tmp_path)["reused"] is True
+    finally:
+        stop(state or {})

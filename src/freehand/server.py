@@ -246,7 +246,17 @@ class Hub:
         self.active = time.time()                    # the last request: a background server ends once idle
         self.workbench = workbench.Workbench(self)
         self.html_previews = HTMLPreviews()
+        self.hybrid: Any = None                       # opt-in local Hybrid project workbench
         self.on_shutdown: Any = None                 # a background server: how /api/shutdown stops it
+
+    def enable_hybrid(self, config: Path | None = None) -> None:
+        """Enable this local service after explicit opt-in; only the operator can choose its config file."""
+        from freehand.hybrid.service import Service
+
+        with self.lock:
+            if self.hybrid is None:
+                directory = auth.home() / "hybrid"
+                self.hybrid = Service(self.cwd, directory / "workspace.sqlite3", config)
 
     def issue_ticket(self, scope: str, held: str = "") -> str:
         """A value for one GET scope, so an image/PDF/EventSource URL does not have to carry the session token.
@@ -277,7 +287,7 @@ class Hub:
 
     def busy(self) -> bool:
         with self.lock:
-            return any(c.busy for c in self.controllers.values())
+            return any(c.busy for c in self.controllers.values()) or bool(self.hybrid and self.hybrid.busy())
 
     def idle_for(self) -> float:
         """How long nothing has run and no page has been open (0 while either)."""
@@ -854,8 +864,11 @@ class Handler(BaseHTTPRequestHandler):
                                                     "Content-Security-Policy": "sandbox; default-src 'none'; "
                                                                                "style-src 'unsafe-inline'"})
             return
+        if url.path in {"/hybrid.html", "/hybrid.css", "/hybrid.js"} and self.hub.hybrid is None:
+            self.reply(404, b"Hybrid is not enabled.\n", "text/plain; charset=utf-8")
+            return
         if url.path in STATIC:
-            if url.path == "/" and "token" in query:
+            if url.path in {"/", "/hybrid.html"} and "token" in query:
                 ok = hmac.compare_digest(query["token"].encode(), self.hub.token.encode())
                 if not ok:
                     self.reply(403, b"This link is not valid for the running server.\n", "text/plain; charset=utf-8")
@@ -863,12 +876,14 @@ class Handler(BaseHTTPRequestHandler):
             data, kind = STATIC[url.path]
             if url.path == "/":
                 data = themed(data)
+            embedded_hybrid = url.path == "/hybrid.html" and query.get("embedded") == "1"
+            ancestors = "'self'" if embedded_hybrid else "'none'"
             self.reply(200, data, kind, {
                 "Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob: "
                                            # site icons of web links in replies (md.js `webIcon`)
                                            "https://www.google.com https://*.gstatic.com; "
                                            "frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; "
-                                           "frame-ancestors 'none'"})
+                                           f"frame-ancestors {ancestors}"})
             return
         if not self.allowed(changing=False, query=query, path=url.path):
             self.reply(403, b"Open Freehand with the address `freehand web` printed; this one carries no sign-in.\n",
@@ -890,6 +905,18 @@ class Handler(BaseHTTPRequestHandler):
     def get(self, path: str, query: dict[str, str]) -> None:
         hub = self.hub
         parts = [p for p in path.split("/") if p]
+        if parts == ["api", "hybrid-status"]:
+            if not self.allowed(changing=False):
+                raise ApiError(403, "Project workbench requires the session token.")
+            self.json({"enabled": hub.hybrid is not None})
+            return
+        if len(parts) == 3 and parts[:2] == ["api", "hybrid"]:
+            if hub.hybrid is None:
+                raise ApiError(404, "Hybrid is not enabled.")
+            if not self.allowed(changing=False):
+                raise ApiError(403, "Hybrid requires the session token.")
+            self.json(self.hybrid_call(hub.hybrid.get, parts[2], query))
+            return
         if parts == ["api", "ticket"]:
             scope = str(query.get("scope") or "")
             if not (scope == "/api/workbench/bootstrap.js"
@@ -1110,8 +1137,29 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             self.json(unexpected(exc), 500)
 
+    @staticmethod
+    def hybrid_call(method: Any, name: str, data: dict[str, Any]) -> Any:
+        try:
+            return method(name, data)
+        except KeyError:
+            raise ApiError(404, "Unknown Hybrid resource or required configuration key.") from None
+        except ValueError as exc:
+            raise ApiError(409, str(exc), "hybrid_refused") from None
+
     def post(self, parts: list[str], data: dict[str, Any]) -> dict[str, Any]:
         hub = self.hub
+        if parts == ["api", "hybrid-status"]:
+            if set(data) != {"enabled"} or data.get("enabled") is not True or not self.allowed(changing=True):
+                raise ApiError(403, "Project workbench requires explicit local opt-in.")
+            hub.enable_hybrid()
+            return {"enabled": True}
+        if len(parts) == 3 and parts[:2] == ["api", "hybrid"]:
+            if hub.hybrid is None:
+                raise ApiError(404, "Hybrid is not enabled.")
+            return self.hybrid_call(hub.hybrid.post, parts[2], data)
+        if parts == ["api", "subscription-connection"]:
+            from freehand.hybrid.subscription_connections import action
+            return self.hybrid_call(action, hub, data)
         if parts == ["api", "model-icons"]:          # the brand icons of model names, asked for in one batch
             asked = data.get("models") if isinstance(data.get("models"), list) else []
             names = [str(n)[:200] for n in asked[:1000] if n]
@@ -1266,8 +1314,11 @@ class Handler(BaseHTTPRequestHandler):
         raise ApiError(404, "Not found.")
 
 
-def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
+def make_server(cwd: Path, port: int = 0, *, hybrid: bool = False,
+                hybrid_config: Path | None = None) -> tuple[ThreadingHTTPServer, Hub]:
     hub = Hub(cwd)
+    if hybrid:
+        hub.enable_hybrid(hybrid_config)
     handler = type("FreehandHandler", (Handler,), {"hub": hub})
     httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
     httpd.daemon_threads = True
@@ -1278,6 +1329,8 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
             controller.closed = True
             controller.suggestions.cancel()
         hub.workbench.close()
+        if hub.hybrid:
+            hub.hybrid.close()
         hub.html_previews.close()
         close()
 
@@ -1285,5 +1338,6 @@ def make_server(cwd: Path, port: int = 0) -> tuple[ThreadingHTTPServer, Hub]:
     return httpd, hub
 
 
-def address(httpd: ThreadingHTTPServer, hub: Hub) -> str:
-    return f"http://127.0.0.1:{httpd.server_address[1]}/?token={hub.token}"
+def address(httpd: ThreadingHTTPServer, hub: Hub, *, standalone_hybrid: bool = False) -> str:
+    page = "hybrid.html" if standalone_hybrid and hub.hybrid else ""
+    return f"http://127.0.0.1:{httpd.server_address[1]}/{page}?token={hub.token}"
