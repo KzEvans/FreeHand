@@ -17,6 +17,7 @@
   const workerStatus = (task, mode) => task?.status === "partial" ? "待人工验收"
     : mode==="workflow" && task?.status==="verified" ? "已完成规则核对" : statusText(task?.status);
   const automatic = node => node.mode==="text" || node.mode==="workflow";
+  const planRequiresReview = plan => plan.nodes.some(node=>node.workflow?.mutating===true);
   const memoryStatus = {pending:"待审阅", publishing:"待核对保存结果", applied:"已发布", rejected:"已驳回",
     dismissed:"已停止审阅", proposed:"候选", verified:"已验收", confirmed:"已确认", hypothesis:"假设"};
   const memoryCategory = {decision:"决定", evidence:"证据", fact:"事实", hypothesis:"假设", preference:"偏好",
@@ -228,6 +229,7 @@
     try { const d = await api("capabilities"); ui.caps = d.runtimes || []; }
     catch { ui.caps=[]; }  // Capability lookup is advisory; no optimistic guesses about models or quotas.
     if (chatIsCurrent(ui.chat)) updateChatModelOptions();
+    if (ui.after?.type==="bot" && $("dialog").open) textRouting($("f-runtime"),$("f-model"),$("f-effort"));
   }
   function filterSpec() {
     return {q:$("search").value, status:$("status-filter").value,role:$("role-filter").value,days:$("time-filter").value};
@@ -398,7 +400,7 @@
   }
   function presentDirect(plan, item, outline) {
     const armed=ui.direct;
-    if (!armed || armed.sent || !Number.isInteger(plan.revision) || !plan.digest) return;
+    if (!armed || armed.sent || planRequiresReview(plan) || !Number.isInteger(plan.revision) || !plan.digest) return;
     function visible(n) {
       const r=n.getBoundingClientRect();
       return r.width>0 && r.height>0 && n.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
@@ -448,8 +450,9 @@
       const state=el("span",planLabel[plan.status]||"状态未确认","tag");
       const mode=plan.nodes.filter(automatic).length;
       item.append(state,title,el("p",`${plan.nodes.length} 项 · ${mode} 项可自动调度`,"kind"));
-      const pending=plan.status==="pending";
-      const present=pending && plan.revision===1 && plan.dispatch_options?.direct===true
+      const pending=plan.status==="pending", manualReview=planRequiresReview(plan);
+      if (manualReview) item.append(el("p",pending?"包含写入 · 必须手动审阅":"包含已审阅的写入步骤","kind"));
+      const present=pending && !manualReview && plan.revision===1 && plan.dispatch_options?.direct===true
         && plan.nodes.length && ui.direct?.project===ui.project
         && ui.direct.task===key(plan.origin_task_id) && !ui.direct.sent;
       if (present) {
@@ -483,7 +486,8 @@
     host.append(section);
   }
   function openPlan(id) {
-    if ($("dialog").open || ui.pending || ui.formPending) return;
+    // The previous dialog may be closed while its final board refresh settles. Inspection is still safe.
+    if ($("dialog").open || ui.pending) return;
     const plan=plans().find(p=>key(p.id)===id);
     if (!plan) return;
     if (ui.direct?.task===key(plan.origin_task_id) && !ui.direct.sent) ui.direct=null;
@@ -492,16 +496,19 @@
     const names=new Map(nodes.map(n=>[n.id,n.title])), fields=$("fields");
     const wrapper=el("section",null,"plan-preview");
     $("dialog-title").textContent=plan.title||"项目计划";
+    const manualReview=planRequiresReview(plan);
     $("dialog-help").textContent=pending
-      ? "批准会启动符合条件的纯文本任务与下方列出的只读工具流程。手动任务不会启动。"
-      : dispatch ? "确认后只尝试已批准且依赖满足的自动任务。不走付费通道。"
+      ? manualReview ? "此计划包含写入。请核对下方具体目标与路径；确认后只执行批准范围内的操作。"
+        : "批准会启动符合条件的纯文本任务与下方列出的只读工具流程。手动任务不会启动。"
+      : dispatch ? manualReview ? "再次调度只尝试已明确批准且依赖满足的任务，可能执行下方已批准的受限写入。"
+        : "确认后只尝试已批准且依赖满足的自动任务。不走付费通道。"
         : "查看计划记录不会启动任务。工具流程只确认实际核对结果；手动任务需单独运行。";
     wrapper.append(el("span",planLabel[plan.status]||"状态未确认","tag"));
     dataRow(wrapper,"审阅版本",plan.revision); dataRow(wrapper,"内容指纹",plan.digest);
     if (known(plan.origin_task_id)) wrapper.append(bttn("查看原始规划请求",()=>{
       $("dialog").close(); reveal(key(plan.origin_task_id));
     }));
-    const list=el("ol",null,"plan-nodes");
+    const list=el("ol",null,"plan-nodes"), evidence=[];
     for (const node of nodes) {
       const item=el("li",null,"plan-node"), task=ui.drawn.taskBy.get(key(plan.task_ids?.[node.id]));
       item.append(el("h3",node.title||node.id),el("span",workerMode(node.mode),"tag"));
@@ -513,7 +520,18 @@
       item.append(el("p",node.instruction || "未提供任务要求","plan-instruction"));
       if (node.workflow) {
         dataRow(item,"工具流程",node.workflow.title);
-        for (const step of node.workflow.steps||[]) dataRow(item,"批准范围",step);
+        dataRow(item,"流程指纹",node.workflow.digest);
+        dataRow(item,"操作范围",node.workflow.mutating===true?"已批准后执行受限写入":"只读");
+        for (const step of node.workflow.steps||[]) {
+          const row=el("div",null,"datum"), scope=el("code",step);
+          scope.style.whiteSpace="pre-wrap";
+          row.append(el("span","批准范围","datum-label"),scope); item.append(row);
+        }
+      }
+      for (const id of node.artifact_ids||[]) {
+        const row=el("div",null,"datum"), value=el("code",id);
+        row.append(el("span","任务材料","datum-label"),value); item.append(row);
+        evidence.push([id,value]);
       }
       if (task) item.append(bttn("查看任务 · "+workerStatus(task,node.mode),()=>{
         $("dialog").close(); reveal(key(task.id));
@@ -527,10 +545,25 @@
     fields.replaceChildren(wrapper);
     $("form-error").hidden=true; $("reject-plan").textContent="驳回计划"; $("reject-plan").hidden=!pending;
     $("submit").hidden=!pending && !dispatch; $("submit").className="primary";
-    $("submit").textContent=pending?"批准并调度":"确认调度待办";
+    $("submit").textContent=pending?(manualReview?"确认写入范围并批准":"批准并调度"):"确认调度待办";
     ui.after=pending||dispatch ? {type:pending?"plan-review":"plan-dispatch",project:ui.project,
       planId:id,revision:plan.revision,digest:plan.digest} : null;
     $("dialog").showModal(); $("dismiss").focus({preventScroll:true});
+    if (evidence.length) {
+      const project=ui.project;
+      api("artifacts?project_id="+encodeURIComponent(project)).then(r=>{
+        if (!wrapper.isConnected || !$("dialog").open || ui.project!==project) return;
+        const receipts=new Map((r.artifacts||[]).filter(a=>!a.project_id || key(a.project_id)===project)
+          .map(a=>[key(a.id),a]));
+        for (const [id,cell] of evidence) {
+          const file=receipts.get(key(id));
+          if (file) {
+            cell.textContent=[file.path,file.version].filter(Boolean).join(" · ")||id;
+            cell.title=id;
+          }
+        }
+      }).catch(()=>{}); // Keep the exact receipt ID even if its metadata is unavailable.
+    }
   }
   function wrappedAction(action) { return () => taskControl(action); }
   function inspector() {
@@ -692,6 +725,10 @@
     });
     const instruction=field("instruction","本次要求","textarea",{required:true,value:t.instruction||t.title,max:16000});
     workspace.readOnly=instruction.readOnly=Boolean(plan);
+    const inherit=el("input"), sourceLabel=el("label",null,"direct-choice");
+    inherit.type="checkbox"; inherit.name="inherit_sources"; inherit.id="f-inherit_sources";
+    sourceLabel.append(inherit,el("span","复用本任务此前明确选择的材料"));
+    $("fields").append(sourceLabel,el("p","默认不复用。本次另选材料时，只使用本次选择，并重新核对版本。","muted"));
     const desc=el("p","","muted"); $("fields").append(desc);
     function refreshRoute(initial=false) {
       const cap=ui.caps.find(c=>c.id===route.value);
@@ -714,26 +751,53 @@
   function chatIsCurrent(view) {
     return view && view===ui.chat && view.project===ui.project && $("chat-dialog").open;
   }
-  function updateChatModelOptions() {
-    const model=$("chat-model"), old=model.value;
-    const cap=ui.caps.find(c=>c.id==="claude" && c.status==="configured");
-    const supplied=cap?.models;
-    const rows=Array.isArray(supplied) ? supplied.map(x=>typeof x==="string"?{id:x}:x)
-      : Object.entries(supplied||{}).map(([id, value])=>({...value,id}));
-    const models=rows.filter(m=>typeof m?.id==="string" && m.id);
-    model.replaceChildren(option("","已配置的默认模型"),...models.map(m=>option(m.id,m.label||m.id)));
-    if (models.some(m=>m.id===old)) model.value=old;
-    model.disabled=!models.length;
-    function efforts() {
-      const select=$("chat-effort"), previous=select.value;
-      const selected=models.find(m=>m.id===(model.value||cap?.default_model));
-      const allowed=selected?.efforts||cap?.efforts||[];
-      const options=Array.isArray(allowed)?allowed.filter(e=>typeof e==="string" && e):[];
-      select.replaceChildren(option("","默认"),...options.map(e=>option(e,e)));
-      if (options.includes(previous)) select.value=previous;
-      select.disabled=!options.length;
+  function textRouting(route, model, effort, reset = false) {
+    const caps=new Map(ui.caps.filter(c=>c?.text_only===true).map(c=>[c.id,c]));
+    const available=c=>c && ["configured","policy-gated"].includes(c.status);
+    const previous=reset?"claude":route.value;
+    const configured=available(caps.get("claude"));
+    const choices=[["claude",configured?caps.get("claude").label||"Claude Code":"Claude Code（待本机核验）"]];
+    for (const [id,label] of [["native","Freehand Native"],["auto","自动选择合规订阅"]]) {
+      if (available(caps.get(id))) choices.push([id,caps.get(id).label||label]);
     }
-    model.onchange=efforts; efforts();
+    route.replaceChildren(...choices.map(([id,label])=>option(id,label)));
+    route.value=choices.some(([id])=>id===previous)?previous:"claude";
+
+    function models(resetChoices) {
+      const cap=caps.get(route.value), previousModel=resetChoices?"":model.value;
+      const supplied=available(cap)?cap.models:null;
+      const rows=Array.isArray(supplied) ? supplied.map(m=>typeof m==="string"?{id:m}:m)
+        : Object.entries(supplied||{}).map(([id, value])=>({...value,id}));
+      const choices=rows.filter(m=>typeof m?.id==="string" && m.id);
+      model.replaceChildren(option("","使用本机默认"),...choices.map(m=>option(m.id,m.label||m.id)));
+      model.value=choices.some(m=>m.id===previousModel)?previousModel:"";
+      model.disabled=!choices.length;
+
+      function efforts(resetChoice) {
+        const old=resetChoice?"":effort.value;
+        const selected=choices.find(m=>m.id===(model.value||cap?.default_model));
+        const allowed=selected?.efforts||(choices.length?cap?.efforts:[])||[];
+        const names=Array.isArray(allowed)?allowed.filter(e=>typeof e==="string" && e):[];
+        effort.replaceChildren(option("","使用默认"),...names.map(e=>option(e,e)));
+        effort.value=names.includes(old)?old:"";
+        effort.disabled=!names.length;
+      }
+      model.onchange=()=>efforts(true); efforts(resetChoices);
+    }
+    route.onchange=()=>models(true); models(reset||route.value!==previous);
+  }
+  function updateChatModelOptions(reset = false) {
+    let route=$("chat-runtime");
+    if (!route) {
+      route=el("select"); route.id="chat-runtime"; route.name="runtime";
+      const label=el("label","运行时"); label.append(route);
+      $("chat-model").closest(".chat-settings").prepend(label);
+    }
+    textRouting(route,$("chat-model"),$("chat-effort"),reset);
+  }
+  function textRouteFields(values) {
+    return {runtime:values.runtime||"claude",...(values.model?{model:values.model}:{}),
+      ...(values.effort?{effort:values.effort}:{})};
   }
   function chatControls(view) {
     if (!chatIsCurrent(view)) return;
@@ -839,8 +903,7 @@
     ui.chat=view;
     $("chat-title").textContent=ui.board.project.name+" · 聊天";
     $("chat-messages").replaceChildren(); $("chat-text").value="";
-    $("chat-model").value=$("chat-effort").value="";
-    updateChatModelOptions();
+    updateChatModelOptions(true);
     $("chat-dialog").showModal(); $("chat-text").focus();
     readChat(view);
   }
@@ -858,11 +921,11 @@
     const view=ui.chat, text=$("chat-text").value.trim();
     if (!chatIsCurrent(view) || ui.chatWrites.has(view.project)) return;
     if (!text) { view.notice="请输入非空消息。"; chatControls(view); return; }
-    const model=$("chat-model").value, effort=$("chat-effort").value;
-    const signature=JSON.stringify([text,model,effort]);
+    const routing=textRouteFields({runtime:$("chat-runtime").value,model:$("chat-model").value,
+      effort:$("chat-effort").value});
+    const signature=JSON.stringify([text,routing]);
     if (view.request?.signature!==signature) view.request={signature,id:crypto.randomUUID()};
-    writeChat(view,"chat",{project_id:view.project,text,request_id:view.request.id,
-      ...(model?{model}:{}),...(effort?{effort}:{})});
+    writeChat(view,"chat",{project_id:view.project,text,request_id:view.request.id,...routing});
   }
 
   async function projectMemory() {
@@ -1006,9 +1069,13 @@
         const d=await api("timeline"+params+"&after="+cursor);
         if(!current())return;
         const rows=d.timeline||[];
-        for(const e of rows){const item=el("li"),info=el("details"); info.append(
-          el("summary",[labelDate(e.created),e.kind].filter(Boolean).join(" · ")),
-          el("p",JSON.stringify(e.payload ?? {},null,2),"note-body"));item.append(info);list.append(item);}
+        for(const e of rows){
+          const item=el("li"), info=el("details"), hits=e.payload?.source_cache_hits;
+          const meta=[labelDate(e.created),e.kind,Number.isSafeInteger(hits)?"本机材料缓存命中 "+hits+" 项":""];
+          info.append(el("summary",meta.filter(Boolean).join(" · ")),
+            el("p",JSON.stringify(e.payload ?? {},null,2),"note-body"));
+          item.append(info);list.append(item);
+        }
         if(rows.length) cursor=rows.at(-1).cursor;
         more.disabled=false;more.hidden=rows.length<100;
       } catch(err){if(current()){more.disabled=false; report(err.message,true);}}
@@ -1022,6 +1089,38 @@
     } catch(err){if(current())note.textContent="用量暂不可读："+err.message;}
     if(current())await readPage();
   }
+  function botArtifactPicker(opened) {
+    const chooser=el("details"), heading=el("summary","附带已登记的项目产物（可选）"), hint=el("p",null,"muted");
+    heading.id="bot-artifact-title";
+    hint.textContent="最多 4 项。选中的文本片段会随请求交给运行时；未选的不会发送。";
+    const list=el("div"), count=el("p","正在读取项目清单…","muted");
+    count.setAttribute("role","status");
+    list.id="bot-artifact-choices"; list.setAttribute("role","group"); list.setAttribute("aria-labelledby",heading.id);
+    chooser.append(heading,hint,list,count); $("fields").append(chooser);
+    const active=()=>ui.after===opened && !ui.formPending && $("dialog").open && ui.project===opened.project;
+    api("artifacts?project_id="+encodeURIComponent(opened.project)).then(r=>{
+      if (!active()) return;
+      const choices=[], seen=new Set();
+      for (const file of r.artifacts||[]) {
+        const id=key(file?.id);
+        if (!id || seen.has(id) || (file.project_id!=null && key(file.project_id)!==opened.project)) continue;
+        seen.add(id);
+        const label=el("label",null,"direct-choice"), checkbox=el("input");
+        checkbox.type="checkbox"; checkbox.name="artifact_ids"; checkbox.value=id;
+        const version=key(file.version);
+        const name=[file.path||id,version?version.slice(0,19):""].filter(Boolean).join(" · ");
+        label.append(checkbox,el("span",name)); list.append(label); choices.push(checkbox);
+        checkbox.addEventListener("change",renderSelection);
+      }
+      function renderSelection() {
+        const selected=choices.filter(c=>c.checked).length;
+        for (const checkbox of choices) checkbox.disabled=!checkbox.checked && selected>=4;
+        count.textContent=choices.length?"已选 "+selected+" / 4 项":"这个项目还没有已登记产物。";
+      }
+      renderSelection();
+    }).catch(e=>{if (active()) count.textContent="暂时读不到产物清单："+e.message;});
+  }
+
   async function showForm(type, priorPlanId = null) {
     if(ui.pending||ui.formPending||$("dialog").open) return;
     $("submit").hidden=false; $("reject-plan").hidden=true;
@@ -1087,18 +1186,21 @@
       try {
         const result=await api("workflows?project_id="+encodeURIComponent(project));
         if(project!==ui.project||$("dialog").open)return;
-        const choices=(result.workflows||[]).map(r=>[r.id,r.title]);
-        if(!choices.length) {report("当前项目还没有配置只读工具流程。");return;}
+        const choices=(result.workflows||[]).map(r=>[r.id,r.title+(r.mutating===true?"（含写入）":"")]);
+        if(!choices.length) {report("当前项目还没有配置可用的工具流程。");return;}
         field("workflow","本机工具流程","select",{required:true,options:choices});
       } catch(e) {report(e.message,true);return;}
     }
     else if(type==="message"||type==="bot") {
       field("text",type==="bot"?"目标、约束与期望产物":"留言","textarea",{required:true,max:16000});
       if (type==="bot") {
+        const route=field("runtime","规划运行时","select"), model=field("model","请求模型","select");
+        const effort=field("effort","思考程度","select");
+        textRouting(route,model,effort,true);
         const label=el("label",null,"direct-choice"), checkbox=el("input");
         checkbox.type="checkbox"; checkbox.name="direct"; checkbox.id="f-direct";
         label.append(checkbox,el("span","展示后自动调度纯文本任务与已配置的只读工具流程")); $("fields").append(label,
-          el("p","默认待审。即使勾选，也不会自动执行需要手动启动的任务。","muted"));
+          el("p","默认待审。含写入的计划始终须手动审阅；手动任务不会自动执行。","muted"));
       }
     }
     else if(type==="revise") field("instruction","新要求","textarea",{required:true,max:16000});
@@ -1122,12 +1224,18 @@
     ui.after={type,task,project:ui.project,revision:t?.revision,version:t?.version,
       requestId:crypto.randomUUID(),priorPlanId};
     $("dialog").showModal(); ($("fields").querySelector("input,textarea,select")||$("dismiss")).focus();
+    if(type==="bot") botArtifactPicker(ui.after);
     if(type==="run") {
       const opened=ui.after;
       api("artifacts?project_id="+encodeURIComponent(opened.project)).then(r=>{
         if (ui.after!==opened || ui.formPending || !$("dialog").open || ui.project!==opened.project) return;
         const choices=(r.artifacts||[]).slice(0,50).map(a=>[key(a.id),a.path+" · "+String(a.version).slice(0,14)]);
-        if(choices.length) field("artifact_id","附带已登记的证据（可选）","select",{options:[["","不发送"],...choices]});
+        if(choices.length) {
+          const source=field("artifact_id","附带已登记的证据（可选）","select",{
+            options:[["","不另选材料"],...choices]
+          });
+          source.onchange=()=>{$("f-inherit_sources").disabled=Boolean(source.value);};
+        }
       }).catch(()=>{}); // The task may still run without an attachment.
     }
   }
@@ -1136,7 +1244,12 @@
     if(ui.formPending||ui.pending || !ui.after) return;
     const {type,task,project,revision,version,requestId,planId,digest,candidateId,priorPlanId}=ui.after;
     if(project!==ui.project) { $("dialog").close(); report("项目已切换，请在目标项目重新打开操作。",true); return; }
-    const values=Object.fromEntries([...new FormData($("form"))].map(([k,v])=>[k,String(v).trim()]));
+    const form=new FormData($("form"));
+    const values=Object.fromEntries([...form].map(([k,v])=>[k,String(v).trim()]));
+    const artifactIds=type==="bot"?[...new Set(form.getAll("artifact_ids").map(key).filter(Boolean))]:[];
+    if (artifactIds.length>4) {
+      $("form-error").textContent="最多附带 4 项产物。"; $("form-error").hidden=false; return;
+    }
     const missing=[...$("fields").querySelectorAll("[required]")].find(x=>!values[x.name]);
     if(missing) {missing.focus(); $("form-error").textContent="请填写非空内容。"; $("form-error").hidden=false; return;}
     ui.formPending=true; busyControls();
@@ -1146,7 +1259,8 @@
       if(type==="task") res=await api("tasks",{...values,project_id:project,parent_id:values.parent_id||null,role:values.role||null});
       if(type==="message") res=await api(type,{...values,project_id:project});
       if(type==="bot") res=await api(type,{text:values.text,project_id:project,
-        direct:values.direct==="on",request_id:requestId,...(priorPlanId?{prior_plan_id:priorPlanId}:{})});
+        direct:values.direct==="on",request_id:requestId,artifact_ids:artifactIds,...textRouteFields(values),
+        ...(priorPlanId?{prior_plan_id:priorPlanId}:{})});
       if(type==="bot-retry") { ui.direct=null; res=await api(type,{task_id:task}); }
       if(type==="plan-workflow") res=await api(type,{project_id:project,workflow:values.workflow,request_id:requestId});
       if(type==="plan-review") res=await api(type,{project_id:project,plan_id:planId,decision,revision,digest});
@@ -1159,8 +1273,9 @@
       if(type==="priority") res=await api("priority",{task_id:task,priority:Number(values.priority),version});
       if(type==="assign") res=await api("assign-role",{task_id:task,role_id:values.role_id||null,version});
       if(type==="run") {
-        const {artifact_id,...run}=values;
-        res=await api("run",{...run,artifact_ids:artifact_id?[artifact_id]:[],task_id:task,request_id:requestId});
+        const {artifact_id,inherit_sources,...run}=values;
+        res=await api("run",{...run,artifact_ids:artifact_id?[artifact_id]:[],
+          inherit_sources:!artifact_id && inherit_sources==="on",task_id:task,request_id:requestId});
       }
       if(type==="task-worktree"||type==="register-artifact") res=await api(type,{...values,task_id:task});
       if(type==="revise"||type==="dependency") res=await api(type,{...values,task_id:task});
@@ -1189,7 +1304,6 @@
       if(type==="task-worktree") notice=res?.worktree?.path ? "隔离工作树已创建："+res.worktree.path
         : "已提交创建，请在任务详情核对工作树。";
       if(type==="register-artifact") notice="文件指纹已登记。可在产物清单中核对。";
-      report(notice);
       if(type==="project") await loadProjects(key(res?.project?.id??res?.id) || undefined);
       else {
         if(type==="task") ui.selected=key(res?.task?.id??res?.id);
@@ -1202,6 +1316,7 @@
         await loadBoard();
         if(type==="task" && ui.selected) reveal(ui.selected);
       }
+      report(notice);
     } catch(err) {
       $("form-error").textContent=err.message+" 请先刷新确认状态，不会自动重试。"; $("form-error").hidden=false;
     } finally { ui.formPending=false;busyControls(); }

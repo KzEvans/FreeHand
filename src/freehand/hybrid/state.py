@@ -182,7 +182,7 @@ def _ordered_nodes(graph, label):
 def _plan_nodes(nodes):
     if not isinstance(nodes, list) or not 1 <= len(nodes) <= PLAN_LIMIT:
         raise StateError(f"A plan must have 1–{PLAN_LIMIT} nodes")
-    allowed = {"id", "title", "instruction", "role_id", "priority", "parent_id", "depends_on", "mode", "workflow"}
+    allowed = {"id", "title", "instruction", "role_id", "priority", "parent_id", "depends_on", "mode", "workflow", "artifact_ids"}
     normalized = {}
     for raw in nodes:
         if not isinstance(raw, dict) or not raw.keys() <= allowed:
@@ -216,7 +216,9 @@ def _plan_nodes(nodes):
                                parent_id=parent, depends_on=deps, mode=mode)
         seal = raw.get("workflow")
         if mode == "workflow":
-            if not isinstance(seal, dict) or set(seal) != {"id", "title", "digest", "steps"}:
+            if not isinstance(seal, dict) or set(seal) - {"mutating"} != {"id", "title", "digest", "steps"}:
+                raise StateError("Workflow must be bound to a reviewed local recipe")
+            if "mutating" in seal and seal["mutating"] is not True:
                 raise StateError("Workflow must be bound to a reviewed local recipe")
             digest, steps = seal["digest"], seal["steps"]
             if (not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
@@ -226,8 +228,18 @@ def _plan_nodes(nodes):
                 "id": _text(seal["id"], "workflow id", 40), "title": _text(seal["title"], "workflow title", 120),
                 "digest": digest, "steps": [_text(step, "workflow step", 600) for step in steps],
             }
+            if seal.get("mutating") is True:
+                normalized[key]["workflow"]["mutating"] = True
         elif "workflow" in raw:
             raise StateError("A workflow binding requires a workflow node")
+        if "artifact_ids" in raw:
+            ids = raw["artifact_ids"]
+            if (mode != "text" or not isinstance(ids, list) or len(ids) > 4
+                    or any(not isinstance(aid, str) or len(aid) != 64
+                           or any(c not in "0123456789abcdef" for c in aid) for aid in ids)
+                    or len(ids) != len(set(ids))):
+                raise StateError("Invalid explicit text-worker artifact references.")
+            normalized[key]["artifact_ids"] = ids
     hierarchy = {}
     dependencies = {}
     for key, node in normalized.items():

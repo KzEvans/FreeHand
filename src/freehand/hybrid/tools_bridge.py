@@ -5,6 +5,7 @@ by the desktop operator, not by a task or a web request. No installer, arbitrary
 method, OS permission grant, profile/account switch or driver daemon management is exposed.
 The optional Edge check records only a targeted footprint and a local operator's verification;
 it never opens a page or installs an extension.
+Only a separate workbench fixture recipe may issue a verified, once-only loopback button action.
 """
 
 from __future__ import annotations
@@ -33,6 +34,11 @@ EDGE_ADDONS_HOST = "microsoftedge.microsoft.com"
 _EDGE_ID = re.compile(r"[a-p]{32}")
 _EDGE_REF = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}")
 _EDGE_PROFILE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
+LOOPBACK_FIXTURE_TITLE = "Freehand Hybrid Local Tool Fixture"
+_SCOPED_BUTTON = "ego.loopback_button"
+_FIXTURE_RECEIPT = "FREEHAND_FIXTURE_V1 "
+_FIXTURE_ORIGIN = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})")
+_FIXTURE_NAME = re.compile(r"[\w .-]{1,80}")
 BINARIES = {"cua": "cua-driver", "ego": "ego-browser"}
 # name: (mutating, description, required argument names)
 _CATALOG = {
@@ -48,6 +54,7 @@ _CATALOG = {
     "ego.screenshot": (False, "Capture a PNG of the named Page into the private artifact directory.", ()),
     "ego.navigate": (True, "Navigate the designated Page to an explicit HTTP(S) URL.", ("url",)),
     "ego.click": (True, "Click one ref from the lease's latest Page snapshot.", ("observation", "ref")),
+    _SCOPED_BUTTON: (True, "Run one verified button action in the explicitly approved local fixture.", ()),
 }
 
 # sqlite tables are private to this optional component; no migration of Freehand upstream stores.
@@ -206,6 +213,104 @@ def _command(name, params, scope, lease):
     if parts.scheme not in {"https", "http"} or not parts.hostname or parts.username is not None or "\\" in url:
         raise ToolBlocked("expected HTTP(S) URL without embedded credentials")
     return ["nodejs"], script + f"await p.goto({_json(url)});\n"
+
+
+@dataclass(frozen=True)
+class LoopbackButtonAction:
+    """A sealed recipe for a self-contained, operator-controlled fixture, not arbitrary local sites.
+
+    The fixture is already open at the origin's root, with no frames, network hooks, prompts or external links.
+    Its one accessible status changes between the specified names without replacing the button or document.
+    The workbench cannot sandbox the app's own code; the caller must trust and approve the fixture.
+    """
+
+    origin: str
+    button_name: str
+    before_status: str
+    after_status: str
+
+    def __post_init__(self):
+        match = _FIXTURE_ORIGIN.fullmatch(self.origin) if isinstance(self.origin, str) else None
+        if not match or not 1024 <= int(match[1]) <= 65535:
+            raise ToolBlocked("fixture requires an exact http://127.0.0.1:PORT origin with a high port")
+        for value in (self.button_name, self.before_status, self.after_status):
+            if not isinstance(value, str) or value != value.strip() or not _FIXTURE_NAME.fullmatch(value):
+                raise ToolBlocked("fixture requires exact, plain accessible names; selectors are not accepted")
+        if self.before_status == self.after_status:
+            raise ToolBlocked("fixture verification needs a distinct before and after status")
+
+
+# Ego's public v2 contract: task.tabs() identifies the tab, snapshot subtree roots resolve a unique locator,
+# and refs are tied to the target document. Unknown snapshot formats must not trigger another action path.
+_FIXTURE_PROGRAM = r"""
+const url = c.origin + "/";
+const rows = (await listTaskSpaces()).filter(s => s.name === c.space);
+if (rows.length !== 1 || rows[0].ownership !== "agent" || rows[0].profileId !== c.profile ||
+    !Number.isSafeInteger(rows[0].id) || rows[0].id <= 0 ||
+    (c.pin && c.pin.space !== rows[0].id)) throw Error("Fixture Space not verified");
+const t = await useTaskSpace(rows[0].id);
+
+async function current(expected) {
+    const tabs = await t.tabs();
+    const tab = tabs[0];
+    if (tabs.length !== 1 || tab.label !== c.page || tab.openedBy !== "agent" ||
+        tab.url !== url || tab.title !== c.title || !/^[A-Za-z0-9_-]{1,120}$/.test(tab.targetId) ||
+        (expected !== null && expected !== tab.targetId)) throw Error("Fixture tab not verified");
+    const info = await tab.page.info();
+    if (!info || info.dialog || info.url !== url || info.title !== c.title) throw Error("Fixture not ready");
+    return tab;
+}
+
+async function subtree(p, root, role, name) {
+    const snapshot = await p.snapshot({scope: "subtree", root, includeActionMarks: true, includeStableLocator: false});
+    const line = snapshot.split(/\r?\n/).slice(1).find(entry => entry.trim());
+    const node = /^\s*(?:- )?([a-z]+) "([^"]+)"(?: \[ref=([1-9][0-9]{0,9})\])?\s*$/.exec(line || "");
+    if (!node || node[1] !== role || node[2] !== name) throw Error("Fixture element not verified");
+    return node[3] ? "@" + node[3] : null;
+}
+
+const tab = await current(c.pin ? c.pin.target : null);
+const page = tab.page;
+const status = c.phase === "verify" ? c.after_status : c.before_status;
+await subtree(page, "loc=role:status", "status", status);
+let ref;
+if (c.phase === "before") {
+    ref = await subtree(page, 'loc=role:button[name="' + c.button_name + '"]', "button", c.button_name);
+    if (!ref) throw Error("Fixture button needs a document-bound reference");
+} else {
+    ref = c.pin.ref;
+    if (!/^@[1-9][0-9]{0,9}$/.test(ref) ||
+        (await subtree(page, ref, "button", c.button_name)) !== ref) throw Error("Fixture reference is stale");
+}
+await current(tab.targetId);
+if (c.phase === "click") await page.click(ref, {clickCount: 1, timeout: 2500});
+console.log(c.receipt + JSON.stringify({nonce: c.nonce, phase: c.phase, space: rows[0].id, target: tab.targetId, ref}));
+"""
+
+
+def _fixture_program(scope, recipe, phase, nonce, pin):
+    config = dict(asdict(recipe), profile=scope.profile, space=scope.space, page=scope.page,
+                  title=LOOPBACK_FIXTURE_TITLE, phase=phase, nonce=nonce, pin=pin, receipt=_FIXTURE_RECEIPT)
+    return f"const c = {_json(config)};\n" + _FIXTURE_PROGRAM
+
+
+def _fixture_pin(result, nonce, phase):
+    if not result.get("ok") or result.get("truncated"):
+        return None
+    rows = [line[len(_FIXTURE_RECEIPT):] for line in result.get("output", "").splitlines()
+            if line.startswith(_FIXTURE_RECEIPT)]
+    if len(rows) != 1 or len(rows[0]) > 512:
+        return None
+    try:
+        proof = json.loads(rows[0])
+    except ValueError:
+        return None
+    if (not isinstance(proof, dict) or set(proof) != {"nonce", "phase", "space", "target", "ref"}
+            or proof["nonce"] != nonce or proof["phase"] != phase or not _positive(proof["space"])
+            or not isinstance(proof["target"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", proof["target"])
+            or not isinstance(proof["ref"], str) or not re.fullmatch(r"@[1-9][0-9]{0,9}", proof["ref"])):
+        return None
+    return {k: proof[k] for k in ("space", "target", "ref")}
 
 
 def edge_store_url(url, extension_id):
@@ -421,10 +526,81 @@ class ToolBridge:
             raise ToolBlocked("invalid or revoked lease; re-observe before resuming")
         return row
 
+    def run_loopback_button(self, lease_id, action_id, recipe):
+        """After approval in the calling workbench, run at most one click and independently verify it."""
+        _text(action_id, "action id")
+        if type(recipe) is not LoopbackButtonAction or "ego" not in self.binaries:
+            raise ToolBlocked("a trusted fixture recipe and explicitly enabled local Ego driver are required")
+        with self._tx() as db:
+            row = self._active(db, lease_id)
+            scope = _scope(row["scope"])
+            if not (scope.profile and scope.space and scope.page):
+                raise ToolBlocked("fixture requires a pinned Profile, agent Space and Page")
+            digest = hashlib.sha256(_json([row["owner"], asdict(scope), _SCOPED_BUTTON, asdict(recipe)]).encode())
+            seal = digest.hexdigest()
+            existing = db.execute("SELECT digest,state FROM fh_tool_action WHERE id=?", (action_id,)).fetchone()
+            if existing:
+                if existing["digest"] != seal:
+                    raise ToolBlocked("action id reused with a different fixture, scope or attempt")
+                state = existing["state"]
+                return {"id": action_id, "state": state, "ok": state == "applied", "replay": True}
+            self._guard_mutation(db, scope)
+            if db.execute("SELECT 1 FROM fh_tool_action WHERE lease=? AND state='dispatching'", (lease_id,)).fetchone():
+                raise ToolBlocked("a command is already running for this lease")
+            db.execute("UPDATE fh_tool_lease SET observation=NULL WHERE id=?", (lease_id,))
+            db.execute("INSERT INTO fh_tool_action(id,lease,name,digest,state,at) VALUES(?,?,?,?,'dispatching',?)",
+                       (action_id, lease_id, _SCOPED_BUTTON, seal, time.time()))
+
+        phase, state, reason = "before", "blocked", "fixture_precondition_unverified"
+        proof = None
+        try:
+            proof = self._fixture_round(lease_id, action_id, scope, recipe, phase)
+            if proof:
+                phase, state, reason = "click", "unknown", "fixture_click_unverified"
+                sent = self._fixture_round(lease_id, action_id, scope, recipe, phase, proof)
+                if sent == proof:
+                    phase, reason = "verify", "fixture_postcondition_unverified"
+                    after = self._fixture_round(lease_id, action_id, scope, recipe, phase, proof)
+                    if after == proof:
+                        state, reason = "applied", None
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+            # The readonly first round cannot click. Once the click round starts, never assume it did not land.
+            state = "blocked" if phase == "before" else "unknown"
+        evidence = None
+        with self._tx() as db:
+            current = db.execute("SELECT state FROM fh_tool_lease WHERE id=?", (lease_id,)).fetchone()
+            if state == "applied" and (not current or current[0] != "active"):
+                state, reason = "unknown", "fixture_lease_fenced_before_confirmation"
+            if state == "applied":
+                evidence = {"source": "ego_fixture", "before": recipe.before_status, "after": recipe.after_status}
+            updated = db.execute("UPDATE fh_tool_action SET state=?,evidence=? WHERE id=? AND state='dispatching'",
+                                 (state, _json(evidence) if evidence else None, action_id)).rowcount
+            if not updated:
+                state = db.execute("SELECT state FROM fh_tool_action WHERE id=?", (action_id,)).fetchone()[0]
+                evidence = None
+        return {"id": action_id, "state": state, "ok": state == "applied", "reason": reason, "replay": False,
+                **({"evidence": evidence} if evidence else {})}
+
+    def _fixture_round(self, lease_id, action_id, scope, recipe, phase, pin=None):
+        nonce = uuid.uuid4().hex
+        code = _fixture_program(scope, recipe, phase, nonce, pin)
+        result = self._run(lease_id, _SCOPED_BUTTON, ["nodejs"], code, action_id, persist_output=False)
+        return _fixture_pin(result, nonce, phase)
+
+    @staticmethod
+    def _guard_mutation(db, scope):
+        pending = db.execute("""
+            SELECT l.scope,a.name FROM fh_tool_action a JOIN fh_tool_lease l ON l.id=a.lease
+            WHERE a.state IN ('dispatching','sent_unverified','unknown')""")
+        if any(_CATALOG[r["name"]][0] and scope.conflicts(_scope(r["scope"])) for r in pending):
+            raise ToolBlocked("prior action has uncertain effects; observe and reconcile")
+
     def dispatch(self, lease_id, action_id, name, params=None):
         """Send exactly one curated command; the rc alone does not verify a changed target."""
         params = {} if params is None else params
         _text(action_id, "action id")
+        if name == _SCOPED_BUTTON:
+            raise ToolBlocked("fixture actions require the separately approved workbench recipe path")
         mutates = tool_help(name)["mutating"]
         kind = name.split(".")[0]
         if kind not in self.binaries:
@@ -456,11 +632,7 @@ class ToolBridge:
                 if not 0 <= time.time() - row["observed_at"] <= 60:
                     raise ToolBlocked("capture is stale; inspect target again")
             if mutates:
-                pending = db.execute("""
-                    SELECT l.scope,a.name FROM fh_tool_action a JOIN fh_tool_lease l ON l.id=a.lease
-                    WHERE a.state IN ('dispatching','sent_unverified','unknown')""")
-                if any(_CATALOG[r["name"]][0] and scope.conflicts(_scope(r["scope"])) for r in pending):
-                    raise ToolBlocked("prior action has uncertain effects; observe and reconcile")
+                self._guard_mutation(db, scope)
                 db.execute("UPDATE fh_tool_lease SET observation=NULL WHERE id=?", (lease_id,))
             db.execute("INSERT INTO fh_tool_action(id,lease,name,digest,state,at) VALUES(?,?,?,?,'dispatching',?)",
                        (action_id, lease_id, name, digest, time.time()))
@@ -484,12 +656,13 @@ class ToolBridge:
                            (action_id, time.time(), lease_id))
         return dict(id=action_id, replay=False, **result)
 
-    def _run(self, lease_id, name, argv, data, action_id):
+    def _run(self, lease_id, name, argv, data, action_id, *, persist_output=True):
         # Captures are not task history: only keep raw output if an operator selected an artifact directory.
         env = {k: os.environ[k] for k in ("HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "SystemRoot") if k in os.environ}
         env["PATH"] = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         kind = name.split(".")[0]
-        directory = Path(tempfile.mkdtemp(prefix=f"{lease_id}-", dir=self.artifacts)) if self.artifacts else None
+        directory = (Path(tempfile.mkdtemp(prefix=f"{lease_id}-", dir=self.artifacts))
+                     if self.artifacts and persist_output else None)
         image = directory / "capture.png" if directory and name.endswith(".screenshot") else None
         if image:
             if kind == "cua":

@@ -1,4 +1,4 @@
-"""Operator-defined read-only recipes. Model proposals can name one, never supply its tools or arguments."""
+"""Operator-defined bounded recipes. Model proposals can name one, never supply tools or arguments."""
 from __future__ import annotations
 
 import hashlib
@@ -7,11 +7,12 @@ import re
 from dataclasses import asdict
 from pathlib import Path
 
+from freehand.hybrid.owned_outputs import output_name
 from freehand.hybrid.tools_bridge import Scope, ToolBlocked, ToolBridge
 
 _KEY = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 _ARTIFACT = re.compile(r"[a-f0-9]{64}")
-_BRIDGE = frozenset(("cua.status", "cua.permissions", "cua.windows", "ego.snapshot", "ego.screenshot"))
+_BRIDGE = frozenset(("cua.status", "cua.permissions", "cua.windows", "ego.snapshot", "ego.screenshot", "ego.local_button"))
 
 
 def _digest(value):
@@ -25,7 +26,7 @@ def _label(value, limit):
     return value
 
 
-def workflows(config, project):
+def workflows(config, project, *, resolve_worktree=None):
     """Validate only this project's trusted local recipes. Discovery never launches a driver."""
     raw = config.get("workflows", {})
     if not isinstance(raw, dict) or len(raw) > 40:
@@ -44,18 +45,21 @@ def workflows(config, project):
             raise ValueError("A workflow has 1–8 ordered steps.")
         normalized, display = [], []
         for step in steps:
-            checked, label = _step(step, config)
+            checked, label = _step(step, config, resolve_worktree)
             normalized.append(checked)
             display.append(label)
         fingerprint = _digest([project, key, title, normalized])
+        binding = {"id": key, "title": title, "digest": fingerprint, "steps": display}
+        if any(step["tool"] in {"output.write_text", "ego.local_button"} for step in normalized):
+            binding["mutating"] = True
         result[key] = {
-            "binding": {"id": key, "title": title, "digest": fingerprint, "steps": display},
+            "binding": binding,
             "steps": normalized,
         }
     return result
 
 
-def _step(step, config):
+def _step(step, config, resolve_worktree=None):
     if not isinstance(step, dict):
         raise ValueError("Invalid workflow step.")
     tool = step.get("tool")
@@ -64,8 +68,25 @@ def _step(step, config):
         if set(step) != {"tool", "artifact_id"} or not isinstance(ref, str) or not _ARTIFACT.fullmatch(ref):
             raise ValueError("Provide one registered artifact ID.")
         return dict(step), f"{tool} · {ref}"
+    if tool == "output.write_text":
+        if set(step) != {"tool", "worktree_task_id", "name", "text"}:
+            raise ValueError("The exact destination and content must be in local configuration.")
+        name = output_name(step["name"])
+        task = step["worktree_task_id"]
+        text = step["text"]
+        if not isinstance(task, str) or not re.fullmatch(r"[a-f0-9]{32}", task):
+            raise ValueError("Pin an explicit task worktree.")
+        if (not isinstance(text, str) or not text.strip() or "\x00" in text
+                or len(text.encode("utf-8")) > 65536):
+            raise ValueError("Expected nonempty configured UTF-8 output up to 64 KiB.")
+        version = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if resolve_worktree is None:
+            raise ValueError("Bind the isolated worktree before reviewing this write recipe.")
+        binding = resolve_worktree(task)
+        label = f"{tool} · {binding['branch']}/hybrid-output/{name} · SHA-256 {version}"
+        return dict(step, worktree=binding), label
     if not isinstance(tool, str) or tool not in _BRIDGE:
-        raise ValueError("Workflow tools must be read-only and on the local allowlist.")
+        raise ValueError("Only read-only or explicitly scoped local workflow tools are on the allowlist.")
     if set(step) - {"tool", "scope", "params"} or not isinstance(step.get("scope"), dict):
         raise ValueError("Invalid driver scope.")
     params, scope = step.get("params", {}), step["scope"]
@@ -77,8 +98,17 @@ def _step(step, config):
             raise ValueError("Cua workflow steps require a named display and, for windows, one named app.")
         if params:
             _label(params["app"], 120)
-    elif set(scope) != {"profile", "space", "page"} or params:
-        raise ValueError("Ego workflow steps require a named Profile, agent Space and Page.")
+    else:
+        if set(scope) != {"profile", "space", "page"}:
+            raise ValueError("Ego workflow steps require a named Profile, agent Space and Page.")
+        if tool == "ego.local_button":
+            from freehand.hybrid.tools_bridge import LoopbackButtonAction
+
+            if set(params) != {"origin", "button_name", "before_status", "after_status"}:
+                raise ValueError("Specify the exact local button and both expected statuses.")
+            LoopbackButtonAction(**params)
+        elif params:
+            raise ValueError("Observation does not accept arbitrary parameters.")
     normalized = asdict(Scope(host="local", **scope))
     drivers = config.get("workflow_drivers", {})
     binary = drivers.get(system) if isinstance(drivers, dict) else None
@@ -95,6 +125,7 @@ def _step(step, config):
     driver = [str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
     details = ", ".join(f"{k}={v}" for k, v in sorted({**scope, **params}.items()))
     label = f"{tool} · {details}"
+    _label(label, 600)
     return {"tool": tool, "scope": normalized, "params": params, "driver": driver}, label
 
 
@@ -139,8 +170,15 @@ def perform_bridge(database: Path, attempt, index, step):
     try:
         lease = bridge.acquire(attempt, Scope(**step["scope"]))
         action = f"workflow-{attempt}-{index}"
-        result = bridge.dispatch(lease, action, tool, step["params"])
-        if not result.get("ok") or result["state"] != "observed":
+        if tool == "ego.local_button":
+            from freehand.hybrid.tools_bridge import LoopbackButtonAction
+
+            result = bridge.run_loopback_button(lease, action, LoopbackButtonAction(**step["params"]))
+            expected = "applied"
+        else:
+            result = bridge.dispatch(lease, action, tool, step["params"])
+            expected = "observed"
+        if not result.get("ok") or result["state"] != expected or result.get("replay"):
             raise ToolBlocked(f"{tool} could not obtain fresh evidence; check the target.")
         return {"tool": tool, "observation": action, **{k: result[k] for k in ("artifact", "image") if k in result}}
     finally:

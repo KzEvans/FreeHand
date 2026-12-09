@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 
-def proposal_prompt(request, roles, prior=None, recipes=()):
+def proposal_prompt(request, roles, prior=None, recipes=(), source_ids=()):
     roster = [{"id": role["id"], "name": role["name"], "description": role["description"][:400]}
               for role in roles if role["kind"] == "fixed" and not role["archived"]][:32]
     return (
@@ -17,9 +17,10 @@ def proposal_prompt(request, roles, prior=None, recipes=()):
         "arguments. Otherwise use mode manual for tools, code edits, browser actions or local evidence not covered "
         "by a recipe. State the evidence needed. Never imply a source was read or a tool used. Include no "
         "credentials. Child nodes are for visual grouping only, not implicit dependencies. No arbitrary model, "
-        "runtime, path, command execution or permission configuration fields. Use the user's language.\n"
+        "runtime, path, command execution or permission configuration fields. A text node may include artifact_ids "
+        "using at most four exact IDs from the explicitly selected source IDs. Use the user's language.\n"
         + json.dumps({"role_roster": roster, "user_request": request, "approved_prior_task_state": prior,
-                      "registered_workflows": list(recipes)}, ensure_ascii=False)
+                      "registered_workflows": list(recipes), "selected_source_ids": list(source_ids)}, ensure_ascii=False)
     )
 
 

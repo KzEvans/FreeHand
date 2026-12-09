@@ -154,3 +154,24 @@ API 等价价格是估算，实际扣费另列。缺少订阅扣减或真实 Mac
 用临时登记文件和独立测试 Profile 验收：批准前不执行；批准后按依赖自动派发；
 修改配置、角色、目标或文件版本后旧授权不能重用；接管、取消或中断后不盲重放。
 查看逐步回执，只把机械核对通过标为完成，不把观察当成实际操作完成。
+
+
+下一轮验收包括明确批准后的受限动作、跨订阅路由和版本材料接力：
+
+~~~sh
+uv run pytest -q tests/test_hybrid_scoped_outputs.py tests/test_hybrid_scoped_tool_actions.py
+uv run pytest -q tests/test_hybrid_dispatch_routes.py tests/test_hybrid_native_text.py
+uv run pytest -q tests/test_hybrid_context_sources.py tests/test_hybrid_route_handoff_integration.py
+~~~
+
+路径或产物版本变化应停等；已有文件永不覆盖。模拟的按钮回执不是实机权限或真实第三方应用通过。
+同一材料第二次读取可复用本机节选缓存，但仍需核对内容指纹；测试替身通过不代表供应商缓存命中，
+也不证明节省了订阅额度。跨订阅的真实账号扣额、Mac 的 Cua/Ego 驱动和窗口接管需要实机另验。
+
+### 实机的本地按钮样例
+
+运行 `python3 -m http.server 8765 --bind 127.0.0.1 --directory docs/fixtures/local-tool`，
+在专用 Ego Profile 和 agent Space 的唯一 Page 打开 `http://127.0.0.1:8765/`。
+配置流程的 `button_name` 为 `Record sample result`，`before_status` 为 `Ready`，
+`after_status` 为 `Recorded`。该样例不联网、不提交表单、不打开其他标签。批准一次应只改变
+本页状态；页签、按钮或初始状态不匹配应阻止点击。真实驱动兼容性仍须在 Mac 上观察。

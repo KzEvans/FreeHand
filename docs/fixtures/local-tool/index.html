@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+<title>Freehand Hybrid Local Tool Fixture</title>
+<h1>Freehand Hybrid local acceptance fixture</h1>
+<button type="button" id="record">Record sample result</button>
+<p role="status" aria-label="Ready" id="result">Ready</p>
+<script>
+  const status = document.getElementById("result");
+  document.getElementById("record").addEventListener("click", () => {
+    if (status.textContent !== "Ready") return;
+    status.textContent = "Recorded";
+    status.setAttribute("aria-label", "Recorded");
+  });
+</script>
+</html>
