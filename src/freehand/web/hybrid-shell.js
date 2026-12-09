@@ -94,6 +94,9 @@
     button.addEventListener("click", () => show(pane));
   }
   conversations.addEventListener("click", () => close());
+  frame.addEventListener("freehand-model-settings", () => {
+    if (active === "bot") void openSettings("account");
+  });
   frame.addEventListener("freehand-show-tasks", () => {
     if (active === "bot") { show("tasks"); buttons.tasks.focus(); }
   });

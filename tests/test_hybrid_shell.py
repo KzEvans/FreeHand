@@ -108,6 +108,9 @@ def test_bot_and_tasks_share_the_original_shell_without_recreating_chat(tmp_path
         page.wait_for(inside("index-rows") + ".textContent.includes('Fixture reviewer')")
         click(page, "#open-project-bot")
         assert page.eval(inside("chat-text") + ".value") == "Main Bot draft"
+        page.eval(inside("bot-model-settings") + ".click()")
+        page.wait_for("Boolean(document.querySelector('dialog.settings[open] [data-section=models]'))")
+        click(page, ".settings-close")
         assert hub.hybrid.get("main-chat", {})["messages"] == []
         assert hub.hybrid.get("chat", {"project_id": project})["messages"] == []
         assert hub.hybrid.get("board", {"project_id": project})["plans"] == []

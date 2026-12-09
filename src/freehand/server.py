@@ -256,9 +256,7 @@ class Hub:
         with self.lock:
             if self.hybrid is None:
                 directory = auth.home() / "hybrid"
-                default = directory / "settings.json"
-                self.hybrid = Service(self.cwd, directory / "workspace.sqlite3",
-                                      config or (default if default.is_file() else None))
+                self.hybrid = Service(self.cwd, directory / "workspace.sqlite3", config)
 
     def issue_ticket(self, scope: str, held: str = "") -> str:
         """A value for one GET scope, so an image/PDF/EventSource URL does not have to carry the session token.
@@ -1159,6 +1157,9 @@ class Handler(BaseHTTPRequestHandler):
             if hub.hybrid is None:
                 raise ApiError(404, "Hybrid is not enabled.")
             return self.hybrid_call(hub.hybrid.post, parts[2], data)
+        if parts == ["api", "subscription-connection"]:
+            from freehand.hybrid.subscription_connections import action
+            return self.hybrid_call(action, hub, data)
         if parts == ["api", "model-icons"]:          # the brand icons of model names, asked for in one batch
             asked = data.get("models") if isinstance(data.get("models"), list) else []
             names = [str(n)[:200] for n in asked[:1000] if n]

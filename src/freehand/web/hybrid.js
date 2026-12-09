@@ -1474,6 +1474,8 @@
     $("back-overview").hidden=false;
     $("open-chat").hidden=true;
     $("close-chat").hidden=true;
+    $("bot-model-settings").hidden=false;
+    $("bot-model-settings").onclick=()=>window.frameElement?.dispatchEvent(new Event("freehand-model-settings"));
     $("bot-show-tasks").hidden=false;
     $("bot-show-tasks").onclick=()=>window.frameElement?.dispatchEvent(new Event("freehand-show-tasks"));
     $("bot-pane").append($("chat-dialog"));

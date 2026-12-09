@@ -132,7 +132,13 @@ def _child_env(runtime, proposal_only=False):
     allow = ("HOME", "PATH", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME")
     env = {k: os.environ[k] for k in allow if k in os.environ}
     # Never search the requested project or a relative PATH component for a CLI binary.
-    env["PATH"] = os.pathsep.join(p for p in env.get("PATH", os.defpath).split(os.pathsep) if os.path.isabs(p))
+    paths = [p for p in env.get("PATH", os.defpath).split(os.pathsep) if os.path.isabs(p)]
+    if sys.platform == "darwin":  # A GUI launched from Finder often receives only the system PATH.
+        home = env.get("HOME", "")
+        if os.path.isabs(home):
+            paths.append(os.path.join(home, ".local", "bin"))
+        paths.extend(("/opt/homebrew/bin", "/usr/local/bin"))
+    env["PATH"] = os.pathsep.join(dict.fromkeys(paths))
     if runtime == "claude":
         env.update(CLAUDE_CODE_DISABLE_FAST_MODE="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
                    CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK="1", CLAUDE_CODE_DISABLE_ULTRATHINK="1")

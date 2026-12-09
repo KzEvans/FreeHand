@@ -143,10 +143,14 @@ class Service:
             thread.join(timeout=2)
 
     def _config(self):
-        if self.config_path is None:
+        path = self.config_path or self.database.with_name("settings.json")
+        try:
+            with path.open(encoding="utf-8") as file:
+                raw = file.read(128001)
+        except FileNotFoundError:
+            if self.config_path is not None:
+                raise
             return {}
-        with self.config_path.open(encoding="utf-8") as file:
-            raw = file.read(128001)
         if len(raw) > 128000:
             raise ValueError("Hybrid local configuration is too large.")
         value = json.loads(raw)

@@ -25,6 +25,8 @@ uv run freehand web --hybrid
 
 ## 本地订阅与能力验收
 
+从原版 **设置 → 模型** 进入，或在主 Bot 点击 **模型设置**。原版 API 连接与官方 CLI 的本机检测是两个入口。Claude Code 只读取官方 CLI 的登录状态，不处理 Claude.ai 登录或凭据；请自行在官方 CLI 登录。Gemini 对应 Antigravity CLI，支持打开终端完成官方登录，实际执行仅限手动选定的任务。检测不会发送提示词。登录成功不等于验证了运行额度或额外费用；运行前仍走本机策略。参考 [Claude Code 认证与使用限制](https://code.claude.com/docs/en/legal-and-compliance) 和 [Antigravity CLI](https://antigravity.google/docs/cli/acp/)。
+
 可传入受信任的本地 JSON：`uv run freehand web --hybrid --hybrid-config /absolute/path/to/hybrid.json`。这个文件是启动者的配置，不允许网页、任务提示或模型输出改写。从原界面直接启用时只读取本机 Freehand 主目录下的 `hybrid/settings.json`（若存在）；启用请求不接受自定义文件路径。不使用真实账户时请省略它，独立用离线测试验证。账号字段只用本地别名，不要放令牌或密码。
 
 `runtimes` 是按 `claude`、`agy`、`native` 分组的对象；每个实际核验过的条目包含：

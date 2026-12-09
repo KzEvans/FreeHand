@@ -33,3 +33,16 @@ def test_main_bot_has_its_own_durable_conversation_and_catalogs(tmp_path):
             service.get("board", {"project_id": MAIN_BOT_THREAD})
     finally:
         service.close()
+
+
+def test_local_policy_file_can_be_added_after_desktop_starts(tmp_path):
+    service = Service(tmp_path, tmp_path / "workspace.sqlite3")
+    try:
+        assert service.get("capabilities", {})["runtimes"][0]["status"] == "unverified"
+        policy = tmp_path / "settings.json"
+        policy.write_text('{"runtimes":{"claude":{"verified_subscription":true,"verified_no_overage":true}}}')
+        assert service.get("capabilities", {})["runtimes"][0]["status"] == "configured"
+        policy.unlink()
+        assert service.get("capabilities", {})["runtimes"][0]["status"] == "unverified"
+    finally:
+        service.close()
