@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 
-def proposal_prompt(request, roles, prior=None):
+def proposal_prompt(request, roles, prior=None, recipes=()):
     roster = [{"id": role["id"], "name": role["name"], "description": role["description"][:400]}
               for role in roles if role["kind"] == "fixed" and not role["archived"]][:32]
     return (
@@ -13,11 +13,13 @@ def proposal_prompt(request, roles, prior=None):
         "role_id (a roster id, or null), priority (integer 0–100), parent_id (node id or null), and depends_on "
         "(list of node IDs whose work must pass verification first). Use mode text ONLY for work possible from "
         "provided context without files, networking, tools or external actions (e.g. outline or analysis). "
-        "Use mode manual for anything needing tools, source retrieval, code edits, browser actions or local "
-        "evidence, and state the needed evidence. Never imply that a source was read or a tool used. Include no "
+        "Use mode workflow only for a matching registered recipe; set workflow to its exact ID string without "
+        "arguments. Otherwise use mode manual for tools, code edits, browser actions or local evidence not covered "
+        "by a recipe. State the evidence needed. Never imply a source was read or a tool used. Include no "
         "credentials. Child nodes are for visual grouping only, not implicit dependencies. No arbitrary model, "
         "runtime, path, command execution or permission configuration fields. Use the user's language.\n"
-        + json.dumps({"role_roster": roster, "user_request": request, "approved_prior_task_state": prior}, ensure_ascii=False)
+        + json.dumps({"role_roster": roster, "user_request": request, "approved_prior_task_state": prior,
+                      "registered_workflows": list(recipes)}, ensure_ascii=False)
     )
 
 
@@ -42,7 +44,7 @@ def decode_proposal(text):
     nodes = result["nodes"]
     if not isinstance(nodes, list) or not 1 <= len(nodes) <= 12:
         raise ValueError("Expected 1–12 reviewable tasks.")
-    if any(not isinstance(node, dict) or node.get("mode") not in ("text", "manual") for node in nodes):
+    if any(not isinstance(node, dict) or node.get("mode") not in ("text", "manual", "workflow") for node in nodes):
         raise ValueError("Every proposed task needs an explicit execution mode.")
     return result
 

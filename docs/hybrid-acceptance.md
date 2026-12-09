@@ -143,3 +143,14 @@ uv run --no-sync --project "$checkout" --directory "$workdir" \
 和未启用优化的混合路线用量基线。分别记录完成率、返工、延迟、工具请求、输入/输出/缓存与思考计数，
 并包含主 bot、worker、复核、重试、检查点、压缩、重读与维护。账户/共享额度池窗口分开，
 API 等价价格是估算，实际扣费另列。缺少订阅扣减或真实 Mac 验收不得写作已节省或已经全量交付。
+
+
+## 自动工具流程的验收入口
+
+运行 `uv run --no-sync pytest -q tests/test_hybrid_workflows.py`，另用
+`uv run --no-sync pytest -q tests/test_hybrid_board.py --require-browser` 检查看板回归。
+两条命令都使用隔离替身，不执行真实模型或用户的现有项目。
+
+用临时登记文件和独立测试 Profile 验收：批准前不执行；批准后按依赖自动派发；
+修改配置、角色、目标或文件版本后旧授权不能重用；接管、取消或中断后不盲重放。
+查看逐步回执，只把机械核对通过标为完成，不把观察当成实际操作完成。

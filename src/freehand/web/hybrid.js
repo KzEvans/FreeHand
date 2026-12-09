@@ -12,8 +12,11 @@
   const statusText = s => labels[s] || String(s || "状态未知");
   const planLabel = {pending:"待审阅", approved:"已批准", rejected:"已驳回"};
   const workerMode = mode => mode === "text" ? "无工具 · 批准后可调度"
+    : mode === "workflow" ? "本机工具流程 · 批准后自动调度"
     : mode === "manual" ? "手动任务 · 需另行确认" : "执行方式未确认";
-  const workerStatus = task => task?.status === "partial" ? "待人工验收" : statusText(task?.status);
+  const workerStatus = (task, mode) => task?.status === "partial" ? "待人工验收"
+    : mode==="workflow" && task?.status==="verified" ? "已完成规则核对" : statusText(task?.status);
+  const automatic = node => node.mode==="text" || node.mode==="workflow";
   const memoryStatus = {pending:"待审阅", publishing:"待核对保存结果", applied:"已发布", rejected:"已驳回",
     dismissed:"已停止审阅", proposed:"候选", verified:"已验收", confirmed:"已确认", hypothesis:"假设"};
   const memoryCategory = {decision:"决定", evidence:"证据", fact:"事实", hypothesis:"假设", preference:"偏好",
@@ -382,15 +385,16 @@
     if (plan.status!=="approved") return false;
     const tasks=ui.drawn.taskBy, ids=plan.task_ids||{};
     if (Object.values(ids).some(id=>["running","cancel_requested"].includes(tasks.get(key(id))?.status))) return false;
-    return plan.nodes.some(node=>node.mode==="text"
-      && ["queued","quota_limited"].includes(tasks.get(key(ids[node.id]))?.status)
+    return plan.nodes.some(node=>automatic(node)
+      && (node.mode==="workflow" ? ["queued","waiting_resource"] : ["queued","quota_limited"])
+        .includes(tasks.get(key(ids[node.id]))?.status)
       && (node.depends_on||[]).every(d=>tasks.get(key(ids[d]))?.status==="verified"));
   }
   function dispatchNote(result, verb) {
     const d=result?.dispatch||{}, started=d.started?.length||0, held=d.held||[];
     if (started || held.length) return verb+`。已启动 ${started} 项；暂缓 ${held.length} 项。`
       +(held[0]?.reason ? " "+held[0].reason : "");
-    return verb+"。没有可立即启动的无工具任务。";
+    return verb+"。没有可立即启动的自动任务。";
   }
   function presentDirect(plan, item, outline) {
     const armed=ui.direct;
@@ -442,8 +446,8 @@
       const item=el("article",null,"plan-card"), title=el("h5",plan.title || "未命名计划"), actions=el("div",null,"actions");
       item.dataset.planId=key(plan.id); item.dataset.planStatus=key(plan.status);
       const state=el("span",planLabel[plan.status]||"状态未确认","tag");
-      const mode=plan.nodes.filter(n=>n.mode==="text").length;
-      item.append(state,title,el("p",`${plan.nodes.length} 项 · ${mode} 项无工具`,"kind"));
+      const mode=plan.nodes.filter(automatic).length;
+      item.append(state,title,el("p",`${plan.nodes.length} 项 · ${mode} 项可自动调度`,"kind"));
       const pending=plan.status==="pending";
       const present=pending && plan.revision===1 && plan.dispatch_options?.direct===true
         && plan.nodes.length && ui.direct?.project===ui.project
@@ -451,12 +455,13 @@
       if (present) {
         const list=el("ol",null,"direct-outline"), nodes=new Map(plan.nodes.map(n=>[n.id,n.title]));
         item.classList.add("direct-plan");
-        item.append(el("p","你已选择展示后调度；只有无工具任务能自动启动。","muted"));
+        item.append(el("p","你已选择展示后调度；只启动纯文本任务和项目中已配置的只读工具流程。","muted"));
         for (const node of plan.nodes) {
           const li=el("li",null,"direct-node");
           li.append(el("strong",node.title||node.id),el("span",workerMode(node.mode),"kind"));
           const deps=(node.depends_on||[]).map(d=>nodes.get(d)||d);
           if (deps.length) li.append(el("span","前置："+deps.join("、"),"kind"));
+          for (const step of node.workflow?.steps||[]) li.append(el("p",step,"kind"));
           list.append(li);
         }
         item.append(list);
@@ -488,9 +493,9 @@
     const wrapper=el("section",null,"plan-preview");
     $("dialog-title").textContent=plan.title||"项目计划";
     $("dialog-help").textContent=pending
-      ? "批准会按本版本生成任务，并启动条件满足的无工具任务。手动任务不会启动；输出仍需验收。"
-      : dispatch ? "确认后只尝试仍待调度或等待额度、且前置已验收的无工具任务。不走付费通道。"
-        : "查看计划记录；不会启动模型。无工具不等于已验收，手动任务需要单独确认后运行。";
+      ? "批准会启动符合条件的纯文本任务与下方列出的只读工具流程。手动任务不会启动。"
+      : dispatch ? "确认后只尝试已批准且依赖满足的自动任务。不走付费通道。"
+        : "查看计划记录不会启动任务。工具流程只确认实际核对结果；手动任务需单独运行。";
     wrapper.append(el("span",planLabel[plan.status]||"状态未确认","tag"));
     dataRow(wrapper,"审阅版本",plan.revision); dataRow(wrapper,"内容指纹",plan.digest);
     if (known(plan.origin_task_id)) wrapper.append(bttn("查看原始规划请求",()=>{
@@ -506,7 +511,11 @@
       dataRow(item,"角色版本",plan.role_versions?.[node.role_id]);
       dataRow(item,"优先级",node.priority); dataRow(item,"验收条件",node.acceptance);
       item.append(el("p",node.instruction || "未提供任务要求","plan-instruction"));
-      if (task) item.append(bttn("查看任务 · "+workerStatus(task),()=>{
+      if (node.workflow) {
+        dataRow(item,"工具流程",node.workflow.title);
+        for (const step of node.workflow.steps||[]) dataRow(item,"批准范围",step);
+      }
+      if (task) item.append(bttn("查看任务 · "+workerStatus(task,node.mode),()=>{
         $("dialog").close(); reveal(key(task.id));
       }));
       list.append(item);
@@ -534,6 +543,7 @@
     const events=Array.isArray(allEvents)?allEvents.filter(e=>!t || key(e.task_id)===id):[];
     const nodes=g.children.get(id)||[];
     box.append(el("h3",t?.title||b.project.name),el("span",t?statusText(t.status):"项目根节点","tag"));
+    if (!t) dataRow(box,"项目编号",b.project.id);
     if (!t && !b.tasks.length) box.append(el("p","还没有任务。添加第一个任务后，进展会出现在图上。","muted"));
     const nav=el("div",null,"actions");
     if (nodes.length) nav.append(bttn(ui.folded.has(id)?"展开子任务":"收起子任务",()=>{
@@ -598,7 +608,7 @@
         if (worktree) {
           dataRow(box,"隔离目录",worktree.path); dataRow(box,"任务分支",worktree.branch);
           dataRow(box,"基线提交",worktree.base);
-        } else if (worker?.mode!=="text") {
+        } else if (!worker || worker.mode==="manual") {
           actions.append(bttn("创建隔离工作树",()=>showForm("task-worktree"),"",true));
         }
         actions.append(bttn("登记产物",()=>showForm("register-artifact"),"",true),
@@ -1037,6 +1047,7 @@
     descriptions["bot-retry"]=["重试规划", "只重新获取原请求的计划，不运行任务。", "确认重试"];
     descriptions["memory-candidate-stage"]=["提议项目记忆", "只暂存候选；需人工核对后才能发布。请勿录入密钥。", "保存候选"];
     descriptions.message=["项目留言","写入项目时间线，不向运行时发送任务或启动模型。","保存留言"];
+    descriptions["plan-workflow"]=["新建工具流程","只创建待审计划。批准后按所列步骤运行，不会调用模型。","生成待审计划"];
     descriptions["task-worktree"]=["创建任务的隔离工作树",
       "从指定提交创建独立 Git 工作树，不切换原工作区的分支，不调用模型。", "确认创建"];
     descriptions["register-artifact"]=["登记任务产物",
@@ -1071,13 +1082,23 @@
           value:t.role_id || ""});
       } catch(e){report(e.message,true);return;}
     }
+    else if(type==="plan-workflow") {
+      const project=ui.project;
+      try {
+        const result=await api("workflows?project_id="+encodeURIComponent(project));
+        if(project!==ui.project||$("dialog").open)return;
+        const choices=(result.workflows||[]).map(r=>[r.id,r.title]);
+        if(!choices.length) {report("当前项目还没有配置只读工具流程。");return;}
+        field("workflow","本机工具流程","select",{required:true,options:choices});
+      } catch(e) {report(e.message,true);return;}
+    }
     else if(type==="message"||type==="bot") {
       field("text",type==="bot"?"目标、约束与期望产物":"留言","textarea",{required:true,max:16000});
       if (type==="bot") {
         const label=el("label",null,"direct-choice"), checkbox=el("input");
         checkbox.type="checkbox"; checkbox.name="direct"; checkbox.id="f-direct";
-        label.append(checkbox,el("span","展示计划后自动调度无工具任务")); $("fields").append(label,
-          el("p","默认待审。即使勾选，也不会自动执行手动任务或验收产物。","muted"));
+        label.append(checkbox,el("span","展示后自动调度纯文本任务与已配置的只读工具流程")); $("fields").append(label,
+          el("p","默认待审。即使勾选，也不会自动执行需要手动启动的任务。","muted"));
       }
     }
     else if(type==="revise") field("instruction","新要求","textarea",{required:true,max:16000});
@@ -1127,6 +1148,7 @@
       if(type==="bot") res=await api(type,{text:values.text,project_id:project,
         direct:values.direct==="on",request_id:requestId,...(priorPlanId?{prior_plan_id:priorPlanId}:{})});
       if(type==="bot-retry") { ui.direct=null; res=await api(type,{task_id:task}); }
+      if(type==="plan-workflow") res=await api(type,{project_id:project,workflow:values.workflow,request_id:requestId});
       if(type==="plan-review") res=await api(type,{project_id:project,plan_id:planId,decision,revision,digest});
       if(type==="plan-dispatch") res=await api(type,{project_id:project,plan_id:planId});
       if(type==="memory-candidate-stage") res=await api(type,{...values,project_id:project,task_id:task});
@@ -1176,7 +1198,7 @@
           const origin=key(res?.task?.id);
           ui.direct=values.direct==="on" && origin ? {project,task:origin,sent:false,scrolled:false} : null;
         }
-        if(type==="bot-retry") ui.selected=ROOT;
+        if(type==="bot-retry"||type==="plan-workflow") ui.selected=ROOT;
         await loadBoard();
         if(type==="task" && ui.selected) reveal(ui.selected);
       }

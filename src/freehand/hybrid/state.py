@@ -182,7 +182,7 @@ def _ordered_nodes(graph, label):
 def _plan_nodes(nodes):
     if not isinstance(nodes, list) or not 1 <= len(nodes) <= PLAN_LIMIT:
         raise StateError(f"A plan must have 1–{PLAN_LIMIT} nodes")
-    allowed = {"id", "title", "instruction", "role_id", "priority", "parent_id", "depends_on", "mode"}
+    allowed = {"id", "title", "instruction", "role_id", "priority", "parent_id", "depends_on", "mode", "workflow"}
     normalized = {}
     for raw in nodes:
         if not isinstance(raw, dict) or not raw.keys() <= allowed:
@@ -210,10 +210,24 @@ def _plan_nodes(nodes):
         if len(set(deps)) != len(deps):
             raise StateError("Duplicate plan dependency")
         mode = raw.get("mode", "text")
-        if mode not in ("text", "manual"):
-            raise StateError("Plan node mode must be text or manual")
+        if mode not in ("text", "manual", "workflow"):
+            raise StateError("Plan node mode must be text, manual or workflow")
         normalized[key] = dict(id=key, title=title, instruction=instruction, role_id=role, priority=priority,
                                parent_id=parent, depends_on=deps, mode=mode)
+        seal = raw.get("workflow")
+        if mode == "workflow":
+            if not isinstance(seal, dict) or set(seal) != {"id", "title", "digest", "steps"}:
+                raise StateError("Workflow must be bound to a reviewed local recipe")
+            digest, steps = seal["digest"], seal["steps"]
+            if (not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
+                    or not isinstance(steps, list) or not 1 <= len(steps) <= 8):
+                raise StateError("Invalid workflow binding")
+            normalized[key]["workflow"] = {
+                "id": _text(seal["id"], "workflow id", 40), "title": _text(seal["title"], "workflow title", 120),
+                "digest": digest, "steps": [_text(step, "workflow step", 600) for step in steps],
+            }
+        elif "workflow" in raw:
+            raise StateError("A workflow binding requires a workflow node")
     hierarchy = {}
     dependencies = {}
     for key, node in normalized.items():
@@ -455,8 +469,9 @@ class Store:
                 _key(val, label)
         with self._tx(True) as db:
             task = self._one(db, "tasks", task_id)
-            if phase == "plan-worker" or expected_plan is not None:
-                self._expect_task_plan(db, task, expected_plan, text_only=phase == "plan-worker")
+            required_mode = {"plan-worker": "text", "plan-workflow": "workflow"}.get(phase)
+            if required_mode or expected_plan is not None:
+                self._expect_task_plan(db, task, expected_plan, required_mode=required_mode)
             old = db.execute("SELECT * FROM attempts WHERE id=?", (rid,)).fetchone()
             if old:
                 if any(old[key] != value for key, value in (("task_id", task_id), ("runtime", runtime),
@@ -600,6 +615,32 @@ class Store:
                                important=(apply and kind in IMPORTANT) or kind in {"error", "action_unknown"})
             return {"cursor": cursor, "applied": apply, "duplicate": False}
 
+    def finish_workflow(self, attempt_id, *, expected_plan, summary):
+        """Commit the mechanical observation receipts, checkpoint and verification together."""
+        with self._tx(True) as db:
+            run = self._one(db, "attempts", attempt_id)
+            task = self._one(db, "tasks", run["task_id"])
+            self._expect_task_plan(db, task, expected_plan, required_mode="workflow")
+            steps = expected_plan["node"]["workflow"]["steps"]
+            actions = list(db.execute("SELECT * FROM actions WHERE attempt_id=?", (attempt_id,)))
+            expected_ids = {f"workflow-{attempt_id}-{i}" for i in range(1, len(steps) + 1)}
+            if (run["phase"] != "plan-workflow" or run["status"] != "running"
+                    or task["active_attempt"] != attempt_id or task["status"] != "running"
+                    or task["revision"] != run["revision"] or len(summary) != len(steps)
+                    or {a["action_id"] for a in actions if a["state"] == "confirmed"} != expected_ids
+                    or self._unsettled(db, task["id"])):
+                raise StateError("The approved workflow does not have all current observation receipts.")
+            state = {"output_excerpt": json.dumps(summary, ensure_ascii=False),
+                     "workflow": expected_plan["node"]["workflow"]["digest"], "revision": run["revision"]}
+            cursor = self._log(db, task["project_id"], task["id"], attempt_id, "workflow-finished", "finished",
+                               {"text": "Local recipe checks completed.", "steps": len(summary)})
+            db.execute("INSERT INTO checkpoints VALUES(?,?,?,?,?,?,?,?)",
+                       (_uid(), attempt_id, task["id"], run["revision"], run["epoch"], cursor, _pack(state), _now()))
+            self._log(db, task["project_id"], task["id"], None, _uid(), "verified",
+                      {"workflow_checks": summary, "not_semantic_acceptance": True})
+            db.execute("UPDATE attempts SET status='verified' WHERE id=?", (attempt_id,))
+            self._update_task(db, task["id"], "verified")
+
     def verify(self, task_id, evidence, *, expected_revision=None, expected_plan=None):
         if isinstance(evidence, str):
             evidence = {"reference": _text(evidence, "evidence")}
@@ -617,13 +658,16 @@ class Store:
             self._update_task(db, task_id, "verified")
             return self._one(db, "tasks", task_id)
 
-    def begin_action(self, attempt_id, action_id, description):
+    def begin_action(self, attempt_id, action_id, description, *, expected_plan=None):
         """Reserve before any external side effect. Existing reservations are never a permit to replay."""
         action_id = _key(action_id, "action ID")
         description = _text(description, "action description")
         with self._tx(True) as db:
             run = self._one(db, "attempts", attempt_id)
             task = self._one(db, "tasks", run["task_id"])
+            if run["phase"] == "plan-workflow" or expected_plan is not None:
+                self._expect_task_plan(db, task, expected_plan,
+                                       required_mode="workflow" if run["phase"] == "plan-workflow" else None)
             key = (task["id"], action_id)
             old = db.execute("SELECT * FROM actions WHERE task_id=? AND action_id=?", key).fetchone()
             if old:
@@ -1198,10 +1242,10 @@ class Store:
         with self._tx() as db:
             return self._plan_for_task(db, self._one(db, "tasks", task_id))
 
-    def _expect_task_plan(self, db, task, expected, *, text_only=False):
+    def _expect_task_plan(self, db, task, expected, *, required_mode=None):
         scope = self._plan_for_task(db, task)
         if (not isinstance(expected, dict) or scope is None or scope != expected or not scope["matches"]
-                or text_only and scope["node"]["mode"] != "text"):
+                or required_mode and scope["node"]["mode"] != required_mode):
             raise StateError("Task does not match an approved current plan task")
         rows = db.execute("SELECT t.* FROM deps d JOIN tasks t ON t.id=d.depends_on WHERE d.task_id=?", (task["id"],))
         for row in rows:

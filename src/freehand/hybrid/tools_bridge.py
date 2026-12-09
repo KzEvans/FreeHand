@@ -399,6 +399,22 @@ class ToolBridge:
             db.execute("UPDATE fh_tool_lease SET state='released',observation=NULL WHERE id=? AND state='active'",
                        (lease_id,))
 
+    def release_stopped_observer(self, owner):
+        """Called after independent operator confirmation that this read-only worker stopped."""
+        _text(owner, "stopped workflow attempt")
+        with self._tx() as db:
+            leases = db.execute("SELECT id FROM fh_tool_lease WHERE owner=? AND state='active'", (owner,)).fetchall()
+            count = 0
+            for row in leases:
+                lease = row["id"]
+                names = db.execute("SELECT name FROM fh_tool_action WHERE lease=?", (lease,)).fetchall()
+                if any(name["name"] not in _CATALOG or _CATALOG[name["name"]][0] for name in names):
+                    raise ToolBlocked("Mutation requires separate reconciliation.")
+                db.execute("UPDATE fh_tool_action SET state='unknown' WHERE lease=? AND state='dispatching'", (lease,))
+                db.execute("UPDATE fh_tool_lease SET state='released',observation=NULL WHERE id=?", (lease,))
+                count += 1
+            return count
+
     def _active(self, db, lease_id):
         row = db.execute("SELECT * FROM fh_tool_lease WHERE id=? AND state='active'", (lease_id,)).fetchone()
         if not row:

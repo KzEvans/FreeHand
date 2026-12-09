@@ -21,6 +21,7 @@ from freehand.hybrid.planner import (
     save_bot_request, worker_prompt,
 )
 from freehand.hybrid.state import Store
+from freehand.hybrid.workflows import bind_nodes, perform_bridge, workflows
 
 RUNTIMES = {
     "claude": ("Claude Code · Claude Pro", "claude-opus-5-5"),
@@ -187,6 +188,10 @@ class Service:
         with Store(self.database) as store:
             if name == "projects":
                 return {"projects": store.list_projects()}
+            if name == "workflows":
+                project = field(query, "project_id", size=180)
+                store.get_project(project)
+                return {"workflows": [item["binding"] for item in workflows(self._config(), project).values()]}
             if name == "artifacts":
                 project = field(query, "project_id", size=180)
                 selected = field(query, "artifact_id", "", 64) or None
@@ -318,6 +323,16 @@ class Service:
                 if current["status"] != "queued" or store.attempts(current["id"]):
                     return {"task": current, "status": current["status"], "replayed": True}
                 return {"task": current, **self._launch(store, current["id"], opts, phase="plan")}
+            if name == "plan-workflow":
+                project = field(data, "project_id", size=180)
+                store.get_project(project)
+                recipes = workflows(self._config(), project)
+                key = field(data, "workflow", size=40)
+                if key not in recipes:
+                    raise ValueError("This workflow is not configured for the current project.")
+                title = recipes[key]["binding"]["title"]
+                nodes = bind_nodes([{"id": "recipe", "title": title, "mode": "workflow", "workflow": key}], recipes)
+                return {"plan": store.create_plan(project, title, nodes, plan_id="local-" + _request_id(data))}
             if name in {"plan-review", "plan-dispatch", "plan-presented", "plan-revise"}:
                 return self._plan_action(store, name, data)
             if name == "tasks":
@@ -389,6 +404,14 @@ class Service:
                 attempt = store.reconcile_stopped(attempt_id, outcome=field(data, "outcome", size=20),
                                                   evidence=field(data, "evidence"),
                                                   effects_known=data.get("effects_known"))
+                if attempt["phase"] == "plan-workflow":
+                    from freehand.hybrid.tools_bridge import ToolBridge
+                    bridge = ToolBridge(self.database.with_name("tools.sqlite3"))
+                    try:
+                        released = bridge.release_stopped_observer(attempt_id)
+                    finally:
+                        bridge.close()
+                    return {"attempt": attempt, "released_observation_leases": released}
                 from freehand.hybrid.policy import PolicyLedger
                 # A lost process might have consumed its reservation; never treat it as free on user reconciliation.
                 with PolicyLedger(self.database.with_name("policy.sqlite3")) as ledger:
@@ -403,8 +426,8 @@ class Service:
                 return self._control(store, task_id, field(data, "action", size=20))
             if name == "run":
                 scope = store.get_plan_for_task(task_id)
-                if scope and scope["node"]["mode"] == "text":
-                    raise ValueError("Use Dispatch on the approved plan for this tool-free task.")
+                if scope and scope["node"]["mode"] in {"text", "workflow"}:
+                    raise ValueError("Use Dispatch on the approved plan for this tool-free or recipe task.")
                 if scope and not scope["matches"]:
                     raise ValueError("The task no longer matches the approved plan.")
                 if task_id.startswith(("bot-", "chat-")):
@@ -498,7 +521,8 @@ class Service:
         if plan["project_id"] != field(data, "project_id", size=180):
             raise ValueError("Plan belongs to another project.")
         if name == "plan-revise":
-            return {"plan": store.revise_plan(plan["id"], field(data, "title", size=500), data.get("nodes"),
+            nodes = bind_nodes(data.get("nodes"), workflows(self._config(), plan["project_id"]), revision=True)
+            return {"plan": store.revise_plan(plan["id"], field(data, "title", size=500), nodes,
                                               expected_revision=data.get("revision"),
                                               expected_digest=data.get("digest"))}
         if name in {"plan-review", "plan-presented"}:
@@ -522,7 +546,7 @@ class Service:
         if self.closing or plan["status"] != "approved":
             return result
         ids = plan["task_ids"]
-        # Only independent approved tasks may run together, and each gets its own fresh quota reservation.
+        # The same slot limit applies to model workers and local recipes; recipes do not reserve model quota.
         tasks = {tid: store.get_task(tid) for tid in ids.values()}
         active = sum(task["status"] in {"running", "cancel_requested"} or tid in self.active
                      for tid, task in tasks.items())
@@ -531,10 +555,12 @@ class Service:
             return result
         for node in sorted(plan["nodes"], key=lambda n: (-tasks[ids[n["id"]]]["priority"], n["id"])):
             task_id = ids[node["id"]]
-            if task_id in self.active or node["mode"] != "text":
+            if task_id in self.active or node["mode"] not in {"text", "workflow"}:
                 continue
             task = store.get_task(task_id)
             allowed = {"queued", "quota_limited"} if retry else {"queued"}
+            if retry and node["mode"] == "workflow":
+                allowed.add("waiting_resource")
             if task["status"] not in allowed:
                 continue
             deps = [store.get_task(ids[dep]) for dep in node["depends_on"]]
@@ -544,24 +570,27 @@ class Service:
                 scope = store.get_plan_for_task(task_id)
                 if not scope["matches"]:
                     raise ValueError("Scope changed after approval; submit a new plan.")
-                references = []
-                for dep in deps:
-                    checkpoint = store.latest_checkpoint(dep["id"])
-                    excerpt = (checkpoint or {}).get("state", {}).get("output_excerpt", "")
-                    references.append({"title": dep["title"], "task_id": dep["id"], "excerpt": excerpt[:800]})
-                for ref, dependency in zip(references, deps):
-                    ref["version"] = str(dependency["revision"])
-                opts = {"workspace": plan["dispatch_options"]["workspace"], "runtime": "claude",
-                        "instruction": worker_prompt(node, references)}
-                if node["role_id"]:
-                    role = store.get_role(node["role_id"])
-                    if role["preferred_runtime"] not in (None, "", "claude"):
-                        result["held"].append({"task_id": task_id, "reason": "Role has no verified tool-free route."})
-                        continue
-                    if role["preferred_model"]:
-                        opts["model"] = role["preferred_model"]
-                response = self._launch(store, task_id, opts, phase="plan-worker", plan_scope=scope,
-                                        context_refs=references)
+                if node["mode"] == "workflow":
+                    response = self._launch_workflow(store, task_id, scope)
+                else:
+                    references = []
+                    for dep in deps:
+                        checkpoint = store.latest_checkpoint(dep["id"])
+                        excerpt = (checkpoint or {}).get("state", {}).get("output_excerpt", "")
+                        references.append({"title": dep["title"], "task_id": dep["id"], "excerpt": excerpt[:800]})
+                    for ref, dependency in zip(references, deps):
+                        ref["version"] = str(dependency["revision"])
+                    opts = {"workspace": plan["dispatch_options"]["workspace"], "runtime": "claude",
+                            "instruction": worker_prompt(node, references)}
+                    if node["role_id"]:
+                        role = store.get_role(node["role_id"])
+                        if role["preferred_runtime"] not in (None, "", "claude"):
+                            result["held"].append({"task_id": task_id, "reason": "Role has no verified tool-free route."})
+                            continue
+                        if role["preferred_model"]:
+                            opts["model"] = role["preferred_model"]
+                    response = self._launch(store, task_id, opts, phase="plan-worker", plan_scope=scope,
+                                            context_refs=references)
             except (ValueError, KeyError) as exc:
                 result["held"].append({"task_id": task_id, "reason": str(exc)})
                 continue
@@ -573,6 +602,97 @@ class Service:
                 continue
             result["held"].append({"task_id": task_id, "reason": response["reason"]})
         return result
+
+    def _current_workflow(self, scope):
+        approved = scope["node"]["workflow"]
+        recipe = workflows(self._config(), scope["project_id"]).get(approved["id"])
+        if recipe is None or recipe["binding"] != approved:
+            raise ValueError("The local workflow changed or is unavailable; review a new plan.")
+        return recipe
+
+    def _launch_workflow(self, store, task_id, scope):
+        recipe = self._current_workflow(scope)
+        attempt = store.start_attempt(task_id, "local-workflow", phase="plan-workflow", expected_plan=scope)
+        stop = threading.Event()
+        thread = threading.Thread(target=self._run_workflow, daemon=True,
+                                  args=(task_id, attempt["id"], scope, recipe, stop))
+        self.active[task_id] = (stop, thread)
+        thread.start()
+        return {"attempt": attempt, "status": "running"}
+
+    def _workflow_artifact(self, store, project, step):
+        from freehand.hybrid.artifacts import recheck
+        hits = artifact_receipt(store, project, step["artifact_id"])
+        if not hits:
+            raise ValueError("The registered evidence is not in the current project.")
+        ref = hits[0]
+        root, _ = self._task_directory(store, ref["task_id"], {"workspace": ref["workspace"]})
+        if str(root) != ref["scope"] or not recheck(root, ref["path"], version=ref["version"])["matches"]:
+            raise ValueError("The artifact changed; register the new version and review again.")
+        return {"tool": step["tool"], "artifact_id": ref["id"], "version": ref["version"]}
+
+    def _run_workflow(self, task_id, attempt_id, scope, recipe, cancel):
+        try:
+            with Store(self.database) as store:
+                receipts = []
+                for index, step in enumerate(recipe["steps"], 1):
+                    action = f"workflow-{attempt_id}-{index}"
+                    if cancel.is_set():
+                        break
+                    reserved = False
+                    try:
+                        with self.lock:
+                            if self.closing or cancel.is_set():
+                                break
+                            self._current_workflow(scope)
+                            ticket = store.begin_action(attempt_id, action, step["tool"], expected_plan=scope)
+                            if not ticket["should_execute"]:
+                                raise ValueError("Previously dispatched workflow step needs reconciliation.")
+                            reserved = True
+                        if step["tool"] == "artifact.recheck":
+                            result = self._workflow_artifact(store, scope["project_id"], step)
+                        else:
+                            result = perform_bridge(self.database, attempt_id, index, step)
+                        store.reconcile_action(task_id, action, "confirmed", json.dumps(result, ensure_ascii=False))
+                        receipts.append(result)
+                    except (ValueError, KeyError, OSError) as error:
+                        # These operations are read-only at their target. An incomplete driver observation is not success.
+                        if reserved:
+                            store.reconcile_action(task_id, action, "not_applied", "No verified observation.")
+                        store.apply_event(attempt_id, "workflow-blocked", "blocked", {
+                            "status": "waiting_resource", "reason": str(error)[:500], "step": index,
+                        })
+                        return
+                if cancel.is_set() or len(receipts) != len(recipe["steps"]):
+                    store.apply_event(attempt_id, "workflow-cancelled", "cancelled", {"reason": "Workflow stopped."})
+                    return
+                # Only deterministic, verified checks unlock dependencies. Do not assume findings from a screenshot.
+                with self.lock:
+                    if cancel.is_set():
+                        store.apply_event(attempt_id, "workflow-cancelled", "cancelled", {"reason": "Workflow stopped."})
+                        return
+                    try:
+                        self._current_workflow(scope)
+                    except ValueError as error:
+                        store.apply_event(attempt_id, "workflow-changed", "blocked", {
+                            "status": "waiting_resource", "reason": str(error)[:500],
+                        })
+                        return
+                    summary = [{"tool": row["tool"], "artifact_id": row.get("artifact_id"),
+                                "version": row.get("version"), "observation": row.get("observation")}
+                               for row in receipts]
+                    store.finish_workflow(attempt_id, expected_plan=scope, summary=summary)
+        except Exception:
+            with Store(self.database) as store:
+                store.apply_event(attempt_id, "workflow-error", "error", {
+                    "reason": "Workflow interrupted. Inspect completed receipts before attempting recovery.",
+                })
+        finally:
+            with self.lock:
+                self.active.pop(task_id, None)
+                if not self.closing:
+                    with Store(self.database) as store:
+                        self._dispatch_plan(store, store.get_plan(scope["plan_id"]))
 
     def _control(self, store, task_id, action):
         running = self.active.get(task_id)
@@ -586,6 +706,10 @@ class Service:
             if running:
                 raise ValueError("This runtime has no verified in-turn pause. Cancel or wait for a checkpoint.")
             store.set_status(task_id, "paused" if action == "pause" else "queued")
+            if action == "resume":
+                scope = store.get_plan_for_task(task_id)
+                if scope and scope["matches"]:
+                    return {"ok": True, "dispatch": self._dispatch_plan(store, store.get_plan(scope["plan_id"]))}
         else:
             raise ValueError("Unknown control action.")
         return {"ok": True}
@@ -618,7 +742,9 @@ class Service:
         instruction = field(data, "instruction", task.get("instruction") or task["title"], 48000 if limited else 16000)
         direct = phase == "plan" and data.get("direct") is True
         if phase == "plan":
-            instruction = proposal_prompt(instruction, store.list_roles(task["project_id"]), data.get("prior"))
+            specs = workflows(self._config(), task["project_id"])
+            public = [{"id": item["binding"]["id"], "title": item["binding"]["title"]} for item in specs.values()]
+            instruction = proposal_prompt(instruction, store.list_roles(task["project_id"]), data.get("prior"), public)
         elif phase == "chat":
             instruction = chat_prompt(instruction, data.get("prior", []))
         configs = self._config().get("runtimes", {})
@@ -775,7 +901,6 @@ class Service:
         provider, account, pool, project = usage_scope
         consumed = False
         seen_terminal = False
-        completed = False
         cli_version = ""
         open_tools: set[str] = set()
         terminal = {"finished", "error", "cancelled", "blocked"}
@@ -816,7 +941,8 @@ class Service:
                                 if self.closing or cancel.is_set():
                                     raise ValueError("Planning interrupted.")
                                 proposal = decode_proposal(payload.get("text"))
-                                plan = store.create_plan(project, proposal["title"], proposal["nodes"],
+                                nodes = bind_nodes(proposal["nodes"], workflows(self._config(), project))
+                                plan = store.create_plan(project, proposal["title"], nodes,
                                                          plan_id="plan-" + attempt_id, origin_task_id=task_id,
                                                          dispatch_options={"workspace": workspace, "direct": direct},
                                                          expected_origin_revision=store.get_attempt(
@@ -874,7 +1000,6 @@ class Service:
                             if applied:
                                 store.checkpoint(attempt_id, state, cursor=outcome["cursor"],
                                                  expected_revision=state["revision"])
-                                completed = True
                         break
                 if not seen_terminal:
                     if open_tools:
@@ -895,7 +1020,7 @@ class Service:
                 ledger.close()
                 with self.lock:
                     self.active.pop(task_id, None)
-                    if plan_scope and completed and not self.closing:
+                    if plan_scope and not self.closing:
                         with Store(self.database) as store:
                             self._dispatch_plan(store, store.get_plan(plan_scope["plan_id"]))
 
